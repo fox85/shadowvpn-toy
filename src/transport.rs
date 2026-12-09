@@ -937,15 +937,17 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 } else {
                     0
                 };
-                if len == 0 {
-                    self.start += head + pad_len;
-                    continue;
-                }
                 if len > self.plausible {
                     return Ok(NextFrame::Implausible(len));
                 }
                 let total = head + len + pad_len;
                 if self.end - self.start >= total {
+                    if len == 0 {
+                        // Wait for the *whole* (possibly padded) empty frame
+                        // before advancing, or the stream loses sync.
+                        self.start += total;
+                        continue;
+                    }
                     let body = self.start + head;
                     if len > out.len() {
                         warn!(
@@ -1362,6 +1364,9 @@ impl TcpHub {
                         let reader = SharedRead(Arc::clone(&shared));
                         let writer = SharedWrite(Arc::clone(&shared));
 
+                        let conn_opts = hub2.opts.clone();
+                        let padding = conn_opts.padding;
+
                         let (out_tx, out_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
                         hub2.outbound.write().await.insert(peer, out_tx);
 
@@ -1372,7 +1377,6 @@ impl TcpHub {
                         // reaching for `hub2` inside it would move the whole Arc
                         // out of the accept loop, which needs it again on the
                         // next iteration.
-                        let conn_opts = hub2.opts.clone();
                         tokio::spawn(async move {
                             if let Err(e) = tcp_read_loop(
                                 reader,
@@ -1392,7 +1396,7 @@ impl TcpHub {
                             writer,
                             out_rx,
                             abort.signal(),
-                            hub2.opts.padding,
+                            padding,
                         ));
                         info!("tcp: accepted connection from {peer}");
                     }
@@ -1647,13 +1651,14 @@ impl TcpClient {
         // handle so the same functions serve either end. No validator: the
         // client trusts the server it dialled.
         let abort = Arc::new(ConnAbort::new());
+        let padding = opts.padding;
 
         let (out_tx, out_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
         tokio::spawn(tcp_write_loop(
             writer,
             out_rx,
             abort.signal(),
-            opts.padding,
+            padding,
         ));
 
         let tx = inbound_tx.clone();

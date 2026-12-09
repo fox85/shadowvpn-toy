@@ -415,6 +415,14 @@ pub struct FileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chnroute: Option<PathBuf>,
 
+    /// Path to an **exclude list**: destination CIDRs that must never be
+    /// routed into the tun (they stay on the direct path). One CIDR per line,
+    /// e.g. `8.8.8.8/32`. Blank lines and `#` comments are ignored. Client
+    /// policy routing only; the server's own address is always excluded
+    /// independently of this file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_ips: Option<PathBuf>,
+
     /// Path to a GeoLite2/GeoIP2 country database (chinadns mode); when set, the
     /// China set is built from it instead of `chnroute`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -825,6 +833,12 @@ pub struct ClientArgs {
     #[arg(long = "chnroute")]
     pub chnroute: Option<PathBuf>,
 
+    /// Path to an exclude list of destination CIDRs that are never tunneled.
+    /// One CIDR per line, e.g. `8.8.8.8/32`; blank lines and `#` comments are
+    /// ignored. Unioned with the built-in (server address) exclusion.
+    #[arg(long = "exclude-ips", value_name = "FILE")]
+    pub exclude_ips: Option<PathBuf>,
+
     /// Path to a GeoLite2/GeoIP2 country database (chinadns mode).
     #[arg(long = "geoip")]
     pub geoip: Option<PathBuf>,
@@ -1117,6 +1131,12 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
         .or_else(|| file.gfwlist.clone())
         .or_else(|| bundle_dir.as_deref().and_then(|d| bundled_gfwlist(mode, d)));
     let chnroute = args.chnroute.clone().or_else(|| file.chnroute.clone());
+    // Explicit CLI path wins over the JSON value. `None` means no external
+    // exclude list — the router still always excludes the server's own IP.
+    let exclude_ips = args
+        .exclude_ips
+        .clone()
+        .or_else(|| file.exclude_ips.clone());
     // Explicit `geoip` (CLI or file) wins; otherwise, in chinadns mode with no
     // `chnroute` either, fall back to a bundled GeoLite2-Country.mmdb so the
     // China set works with no configured path.
@@ -1173,6 +1193,7 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
         dns_remote,
         gfwlist,
         chnroute,
+        exclude_ips,
         geoip,
         geoip_country: args
             .geoip_country
@@ -1761,6 +1782,7 @@ mod tests {
                 dns_remote: None,
                 gfwlist: None,
                 chnroute: None,
+                exclude_ips: None,
                 geoip: None,
                 geoip_country: None,
                 restore_dns: false,
@@ -2145,6 +2167,46 @@ mod tests {
             args.resolve(),
             Err(ConfigError::Invalid { field: "transport", .. })
         ));
+    }
+
+    #[test]
+    fn exclude_ips_path_flows_from_cli_and_json() {
+        // The external CIDR list is optional; by default no file is loaded.
+        let base = ClientArgs {
+            config: None,
+            server: Some("host:1".to_string()),
+            password: Some("pw".to_string()),
+            tun_ip: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            peer_ip: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            ..ClientArgs::empty()
+        };
+        assert!(base.clone().resolve().unwrap().policy.exclude_ips.is_none());
+
+        // CLI flag reaches PolicyConfig.
+        let cli = ClientArgs {
+            exclude_ips: Some(PathBuf::from("/tmp/cli-exclude.txt")),
+            ..base.clone()
+        };
+        assert_eq!(
+            cli.clone().resolve().unwrap().policy.exclude_ips,
+            Some(PathBuf::from("/tmp/cli-exclude.txt"))
+        );
+
+        // JSON field reaches PolicyConfig too, and CLI wins over JSON.
+        let file: FileConfig =
+            serde_json::from_str(r#"{"exclude_ips":"/tmp/json-exclude.txt"}"#).unwrap();
+        let from_json = ClientArgs {
+            exclude_ips: None,
+            ..base
+        };
+        assert_eq!(
+            resolve_policy(&from_json, &file).unwrap().exclude_ips,
+            Some(PathBuf::from("/tmp/json-exclude.txt"))
+        );
+        assert_eq!(
+            resolve_policy(&cli, &file).unwrap().exclude_ips,
+            Some(PathBuf::from("/tmp/cli-exclude.txt"))
+        );
     }
 
     #[test]

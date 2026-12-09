@@ -365,7 +365,9 @@ async fn run(cfg: ServerConfig) -> Result<()> {
     // `Transport` abstraction, so the UDP and TCP paths share one implementation.
     let wire_len = if cfg.transport.is_tcp() {
         // A TCP frame carries the same datagram plus framing, and (when
-        // padding is on) up to `cfg.padding` random bytes on top.
+        // padding is on) up to `cfg.padding` random bytes on top. The TLS
+        // record header is 5 bytes instead of the plain 2-byte prefix, so add
+        // headroom so a maximally padded frame is never called oversized.
         max_tcp_wire_size(cfg.cipher, cfg.padding) + obfs::MAX_HEADER
     } else {
         max_datagram_size(cfg.cipher) + obfs::MAX_HEADER

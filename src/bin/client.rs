@@ -130,6 +130,7 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
     if let Some(name) = cfg.obfs.as_deref() {
         info!("carrier obfuscation: {name}");
     }
+
     info!("carrier transport  : {}", cfg.transport.name());
     info!("tunnel MTU         : {}", cfg.tun.mtu);
     if cfg.transport.is_tcp() {

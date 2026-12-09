@@ -25,6 +25,7 @@ use std::sync::Mutex;
 
 use log::{debug, warn};
 
+use super::chnroute::ExcludeList;
 use super::proxy::IpSink;
 
 /// Add (or delete) a route for `dst/prefix` whose output device is the tun
@@ -61,6 +62,10 @@ pub struct TunRouter {
     /// client's own encrypted datagrams back into the tunnel, an amplification
     /// loop that floods the UDP socket until sends fail with ENOBUFS.
     excluded: HashSet<Ipv4Addr>,
+    /// Operator-supplied CIDR ranges that must never be tunneled. Loaded from
+    /// the `exclude_ips` file; unioned with `excluded` (the server's own
+    /// address), never a replacement for it.
+    excluded_ranges: ExcludeList,
     /// Every address we have installed a route for (for cleanup + dedup).
     added: Mutex<HashSet<Ipv4Addr>>,
 }
@@ -73,19 +78,31 @@ impl TunRouter {
             ifindex,
             tun_ip,
             excluded: HashSet::new(),
+            excluded_ranges: ExcludeList::default(),
             added: Mutex::new(HashSet::new()),
         })
     }
 
     /// Never install a route for `ip` (e.g. the VPN server's own address).
+    ///
+    /// This is the built-in exclusion that prevents the client's own encrypted
+    /// datagrams being fed back into the tun. It is always applied, with or
+    /// without an external exclude list.
     pub fn exclude(mut self, ip: Ipv4Addr) -> Self {
         self.excluded.insert(ip);
         self
     }
 
+    /// Add an operator-supplied set of CIDRs to never tunnel, e.g. a file
+    /// containing `8.8.8.8/32` on one line. Unioned with [`Self::exclude`].
+    pub fn exclude_cidr(mut self, list: ExcludeList) -> Self {
+        self.excluded_ranges = list;
+        self
+    }
+
     /// Install a route for `ip` if we have not already, recording it for cleanup.
     pub fn add_route(&self, ip: Ipv4Addr) -> io::Result<()> {
-        if self.excluded.contains(&ip) {
+        if self.excluded.contains(&ip) || self.excluded_ranges.contains(ip) {
             debug!("not routing excluded address {ip} into the tun");
             return Ok(());
         }
@@ -155,6 +172,7 @@ mod tests {
             ifindex: 0,
             tun_ip: Ipv4Addr::new(10, 9, 0, 2),
             excluded: HashSet::new(),
+            excluded_ranges: ExcludeList::default(),
             added: Mutex::new(HashSet::new()),
         }
     }
@@ -171,6 +189,46 @@ mod tests {
             .add_route(server)
             .expect("exclusion is a silent no-op");
         assert!(router.added.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cidr_exclusion_blocks_a_whole_subnet() {
+        // One CIDR per line, exactly as the external file is written.
+        let list = super::super::chnroute::ExcludeList::from_lines([
+            "8.8.8.8/32",
+            "203.0.113.0/24",
+        ]);
+        let router = test_router().exclude_cidr(list);
+
+        for ip in [
+            Ipv4Addr::new(8, 8, 8, 8),
+            Ipv4Addr::new(203, 0, 113, 0),
+            Ipv4Addr::new(203, 0, 113, 200),
+            Ipv4Addr::new(203, 0, 113, 255),
+        ] {
+            router
+                .add_route(ip)
+                .unwrap_or_else(|e| panic!("{ip} should be excluded: {e}"));
+        }
+        // No excluded address was recorded for cleanup, and no syscall was
+        // attempted (a non-excluded address would hit the real routing stack).
+        assert!(router.added.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cidr_exclusion_unions_with_server_address() {
+        let server = Ipv4Addr::new(157, 245, 227, 200);
+        let list = super::super::chnroute::ExcludeList::from_lines(["8.8.8.8/32"]);
+        let router = test_router().exclude(server).exclude_cidr(list);
+        router.add_route(server).unwrap();
+        router.add_route(Ipv4Addr::new(8, 8, 8, 8)).unwrap();
+        assert!(router.added.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn empty_exclude_list_changes_nothing() {
+        let router = test_router().exclude_cidr(Default::default());
+        assert!(!router.excluded_ranges.contains(Ipv4Addr::new(8, 8, 8, 8)));
     }
 }
 

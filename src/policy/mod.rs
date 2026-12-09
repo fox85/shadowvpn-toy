@@ -134,6 +134,10 @@ pub struct PolicyConfig {
     pub gfwlist: Option<PathBuf>,
     /// China route (CIDR) file (one source for chinadns mode).
     pub chnroute: Option<PathBuf>,
+    /// External exclude list: destination CIDRs that are never tunneled.
+    /// One CIDR per line (e.g. `8.8.8.8/32`), loaded at startup and unioned
+    /// with the always-excluded VPN server address.
+    pub exclude_ips: Option<PathBuf>,
     /// GeoLite2/GeoIP2 country database; when set, chinadns mode builds the
     /// China set from it (takes precedence over `chnroute`).
     pub geoip: Option<PathBuf>,
@@ -177,9 +181,10 @@ impl Drop for CacheGuard {
 
 /// Start policy routing and the split-DNS resolver.
 ///
-/// Loads the mode's data file, builds the [`route::TunRouter`] (seeding a route
-/// for the clean DNS upstream so it is reached through the tunnel, plus host
-/// routes that attract public resolver IPs onto the TUN), and spawns the
+/// Loads the mode's data file and the optional external exclude list, builds
+/// the [`route::TunRouter`] (seeding a route for the clean DNS upstream so it is
+/// reached through the tunnel, plus host routes that attract public resolver
+/// IPs onto the TUN), and spawns the
 /// optional UDP stub on `dns_listen`. DNS queries that appear on the TUN as
 /// IPv4 UDP/53 are intercepted in user-mode by the same [`Resolver`]. The
 /// returned [`PolicyHandle`] owns the teardown guard, so keep it alive for as
@@ -270,6 +275,31 @@ pub async fn spawn(
         .with_context(|| format!("setting up routing for tun device {tun_name}"))?;
     if let IpAddr::V4(v4) = server_ip {
         router = router.exclude(v4);
+    }
+    // External exclude list: one CIDR per line. Unioned with the built-in
+    // server-address exclusion above, never a replacement for it.
+    if let Some(path) = cfg.exclude_ips.as_ref() {
+        let list = chnroute::ExcludeList::load(path)
+            .with_context(|| format!("loading exclude list from {}", path.display()))?;
+        log::info!(
+            "loaded {} excluded CIDR range(s) from {}",
+            list.len(),
+            path.display()
+        );
+        // A very common entry is 8.8.8.8/32 — which is also the default clean
+        // DNS upstream. Excluding it stops both the upstream's tunnelled route
+        // and the host-DNS attract route, so split DNS would silently go
+        // direct. Make that consequence explicit instead of a mystery.
+        if let IpAddr::V4(v4) = cfg.dns_remote.ip() {
+            if list.contains(v4) {
+                log::warn!(
+                    "exclude list contains the clean DNS upstream {v4}; it will stay \
+                     on the direct path and split DNS will not tunnel that resolver — \
+                     set dns_remote to a different address if that is unintended"
+                );
+            }
+        }
+        router = router.exclude_cidr(list);
     }
     let router = Arc::new(router);
 
