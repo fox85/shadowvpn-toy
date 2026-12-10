@@ -1111,12 +1111,18 @@ async fn join_opt(
 }
 
 async fn policy_task_result(handle: &mut Option<shadowvpn::policy::PolicyHandle>) -> Result<()> {
-    match handle.as_mut() {
-        Some(h) => match (&mut h.task).await {
-            Ok(inner) => inner.context("DNS proxy loop failed"),
-            Err(join) => Err(anyhow::Error::new(join).context("DNS proxy task panicked")),
+    // `chnroute` mode has no proxy task: stay pending so the run loop keeps
+    // relaying until shutdown, exactly as when no policy handle exists.
+    let task = match handle.as_mut() {
+        Some(h) => match h.task.as_mut() {
+            Some(task) => task,
+            None => std::future::pending().await,
         },
         None => std::future::pending().await,
+    };
+    match task.await {
+        Ok(inner) => inner.context("DNS proxy loop failed"),
+        Err(join) => Err(anyhow::Error::new(join).context("DNS proxy task panicked")),
     }
 }
 
@@ -1134,7 +1140,11 @@ async fn start_policy_and_installer(
 ) -> Result<()> {
     let want_dns = cfg.policy.mode.is_enabled() || cfg.magic_dns;
     if want_dns && policy_handle.is_none() {
-        if cfg.policy.mode.is_enabled() {
+        if cfg.policy.mode == shadowvpn::policy::Mode::ChnRoute {
+            info!(
+                "policy routing mode = chnroute; China IPs direct, everything else via tun (no DNS proxy)"
+            );
+        } else if cfg.policy.mode.is_enabled() {
             info!(
                 "policy routing mode = {}; only matched destinations are tunneled",
                 cfg.policy.mode.name()
@@ -1150,7 +1160,10 @@ async fn start_policy_and_installer(
         )
         .await
         .context("failed to start DNS proxy")?;
-        *dns_slot.lock().unwrap() = Some(Arc::clone(&handle.resolver));
+        // `chnroute` mode returns `resolver: None`, so TUN DNS interception
+        // stays off and UDP/53 follows the installed IP routes like any other
+        // packet. DNS-based modes get their resolver exactly as before.
+        *dns_slot.lock().unwrap() = handle.resolver.clone();
         *policy_handle = Some(handle);
     }
     if cfg.accept_routes && installer_slot.lock().unwrap().is_none() {
@@ -1172,8 +1185,11 @@ async fn shutdown_policy(
 ) {
     *dns_slot.lock().unwrap() = None;
     if let Some(mut old) = handle.take() {
-        old.task.abort();
-        let _ = (&mut old.task).await;
+        if let Some(mut task) = old.task.take() {
+            task.abort();
+            let _ = (&mut task).await;
+        }
+        // Dropping `old` runs RouteGuard::drop, removing the installed routes.
         drop(old);
     }
 }

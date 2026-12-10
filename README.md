@@ -865,13 +865,17 @@ cd desktop/src-tauri && cargo run
 
 ---
 
-## Policy routing (gfwlist / chinadns) — client, Linux + macOS + Windows
+## Policy routing (gfwlist / chinadns / chnroute) — client, Linux + macOS + Windows
 
 By default the client is a *full* tunnel: every packet that reaches the TUN is
 encrypted to the server, and what you route into the TUN is your business (see
 the next section). For the common case of "send only some destinations through
 the tunnel", the client has a built-in **policy-routing** mode — no external
 daemon, and no `ipset`/`iptables`/`nft` required.
+
+`gfwlist` and `chinadns` use the split-DNS proxy described below. The third
+mode, `chnroute`, is deliberately different: it routes **by destination IP
+only**, starts no DNS proxy, and is documented in its own section at the end.
 
 A small **split-DNS proxy** runs inside the client. For each query it decides
 whether the name should be tunneled and, for those that should be, programs a
@@ -900,12 +904,13 @@ The proxy is built for low latency:
   <img src="docs/policy-routing.svg" alt="ShadowVPN client policy routing — control and data plane" width="100%">
 </p>
 
-Two modes:
+Three modes:
 
 | Mode       | Decision                                                            | Needs       |
 |------------|--------------------------------------------------------------------|-------------|
 | `gfwlist`  | tunnel names listed in a gfwlist file; everything else is direct    | `--gfwlist` |
 | `chinadns` | query a domestic + a clean resolver; tunnel anything **not** resolving to an in-China address. An optional `--gfwlist` is a force-tunnel override | `--chnroute` or `--geoip` (+ optional `--gfwlist`) |
+| `chnroute` | **by IP only**: China-set IPs direct, every other IP via the tun, no DNS lookup involved | `--chnroute` or `--geoip` |
 | `full`     | no policy routing (the default)                                     | —           |
 
 ```sh
@@ -926,6 +931,10 @@ sudo ./target/release/shadowvpn-client -c client.json \
 sudo ./target/release/shadowvpn-client -c client.json \
   --mode chinadns --geoip /etc/shadowvpn/GeoLite2-Country.mmdb \
   --gfwlist /etc/shadowvpn/gfwlist.txt
+
+# chnroute mode: route by IP, no split DNS at all
+sudo ./target/release/shadowvpn-client -c client.json \
+  --mode chnroute --chnroute /etc/shadowvpn/chnroute.txt
 ```
 
 Policy routing only takes effect for names resolved **through** the split-DNS
@@ -937,16 +946,21 @@ Relevant config / flags (all client-only; CLI overrides JSON):
 
 | JSON field    | CLI flag        | Meaning                                                    | Default              |
 |---------------|-----------------|-----------------------------------------------------------|----------------------|
-| `mode`        | `--mode`        | `full` \| `gfwlist` \| `chinadns`                          | `full`               |
+| `mode`        | `--mode`        | `full` \| `gfwlist` \| `chinadns` \| `chnroute`             | `full`               |
 | `dns_listen`  | `--dns-listen`  | address the split-DNS proxy listens on                    | `127.0.0.1:53`       |
 | `dns_local`   | `--dns-local`   | domestic / direct DNS upstream                            | `114.114.114.114:53` |
 | `dns_remote`  | `--dns-remote`  | clean DNS upstream (reached through the tunnel)           | `8.8.8.8:53`         |
 | `gfwlist`     | `--gfwlist`     | domain-suffix file (gfwlist mode; optional force-tunnel list in chinadns mode) | —                    |
-| `chnroute`    | `--chnroute`    | China CIDR file (chinadns mode)                           | —                    |
+| `chnroute`    | `--chnroute`    | China CIDR file (chinadns / chnroute mode)                 | —                    |
 | `geoip`       | `--geoip`       | GeoLite2/GeoIP2 `.mmdb`; builds the China set from it     | —                    |
 | `geoip_country` | `--geoip-country` | ISO country code to select from the GeoIP database    | `CN`                 |
 | `prewarm`     | `--no-prewarm`  | pre-resolve common domains into the cache on startup        | built-in list        |
 | `cache_file`  | `--cache-file` / `--no-cache-persist` | persist the DNS cache across restarts        | `dns-cache.json` (next to the binary) |
+
+`dns_listen`, `dns_local`, `dns_remote`, `cache_file` and `prewarm` belong to
+the DNS-based modes only. In `chnroute` mode they are **not needed** — you do
+not have to declare them, and if you do they are ignored (no proxy is bound, no
+cache file is written, nothing is pre-warmed).
 
 * **gfwlist file** — one domain per line; `#`/`!` comments and a leading `*.`/`.`
   are accepted (the plain list produced by `gfwlist2dnsmasq`, not the base64
@@ -968,6 +982,8 @@ needs it but no path is configured:
   bundled `gfwlist.txt` as its force-tunnel override (names on the list always
   take the clean tunneled path). This matches the iOS client, whose network
   extension always injects its bundled `gfwlist.txt` in chinadns mode.
+* `chnroute` mode with no `--chnroute`/`--geoip` also falls back to a bundled
+  `GeoLite2-Country.mmdb`. It never auto-applies a `gfwlist.txt`.
 
 So the packaged clients run these modes out of the box; an explicit
 `--gfwlist`/`--geoip`/`--chnroute` path is only needed to override a bundled
@@ -987,6 +1003,55 @@ OS routing interface (rtnetlink, `PF_ROUTE`, or the Windows IP Helper API), so n
 `ipset`/`iptables`/`route`/`netsh` binaries are involved for routing. The
 `docker/run-e2e-policy.sh` test exercises both modes end to end. (The server still
 needs forwarding + NAT so tunneled traffic can egress — see below.)
+
+### chnroute mode — route by IP, no DNS
+
+`gfwlist` and `chinadns` decide per **domain name** and install a `/32` route
+only after a DNS answer arrives. `chnroute` mode decides per **destination IP**
+at startup instead:
+
+```
+merged(China set ∪ protected ranges) → invert → split into CIDR prefixes
+                                     → install as tunnel routes
+```
+
+| Destination | Route installed | Path |
+| --- | --- | --- |
+| inside the China set | none | **direct** |
+| outside the China set | CIDR prefix → tun | **tunnel, immediately** |
+
+So connecting straight to `8.8.8.8`, `8.8.4.4`, `1.1.1.1`, `1.0.0.1` — or any
+other non-China IP — goes through the tunnel **without waiting for a DNS
+query**, and China IPs stay direct. There is no split-DNS proxy, no TUN DNS
+interception, no DNS cache, no pre-warming, and no `/32` host routes added by
+DNS results. UDP/53 is treated exactly like any other packet.
+
+```json
+{
+  "server": "vpn.example.com:8388",
+  "password": "correct horse battery staple",
+  "mode": "chnroute",
+  "chnroute": "/etc/shadowvpn/chnroute.txt"
+}
+```
+
+That is the whole config: `dns_listen`, `dns_local`, `dns_remote`,
+`cache_file` and `prewarm` are not needed and are ignored if present. The only
+required extra input is the China set (`--chnroute` CIDR file, `--geoip`
+database, or a bundled `GeoLite2-Country.mmdb`). Startup logs how many prefixes
+were installed and how long it took; all of them are removed on exit.
+
+**Never tunnelled, regardless of geography.** Before inverting, the VPN server
+IP `/32`, the physical source `/24`, the TUN's own `/24`, loopback, RFC1918
+LANs, CGNAT, link-local, multicast and reserved space are carved out. Routing
+any of those into the tun would break local networking or feed the client's own
+encrypted datagrams back into the tunnel (an amplification loop). This is why
+**no `0.0.0.0/0` default route is ever installed** — only concrete prefixes.
+An empty China set is rejected rather than tunnelling the whole internet.
+
+**Unchanged behaviour.** `gfwlist` and `chinadns` keep their exact existing
+logic: `chnroute` mode is a separate path that never touches the split-DNS
+resolver, the attracted resolver `/32` routes, or any DNS-related config.
 
 ---
 
@@ -1074,7 +1139,7 @@ src/
   config.rs       JSON file + clap CLI config, merge/validate
   tun_device.rs   async TUN wrapper (tun-rs: macOS utun, Linux, Windows Wintun)
   magic.rs        Magic DNS: hostname table + peer lookup
-  policy/         client policy routing (gfwlist / chinadns, user-mode)
+  policy/         client policy routing (gfwlist / chinadns / chnroute, user-mode)
     mod.rs        Mode, PolicyConfig, orchestration
     gfwlist.rs    domain-suffix matching
     chnroute.rs   China IP range lookup

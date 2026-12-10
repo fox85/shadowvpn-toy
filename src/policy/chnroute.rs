@@ -1,40 +1,23 @@
-//! IPv4 CIDR sets used by **chinadns mode** and by the policy **exclude list**.
+//! China IPv4 route table for **chinadns mode**.
 //!
-//! Two distinct sets share one parser and one lookup engine in this module:
-//!
-//! * [`ChnRoute`] — the IPv4 ranges allocated to China (the classic
-//!   `chnroute.txt` derived from APNIC delegations). chinadns mode uses it to
-//!   decide whether a DNS answer points at a domestic address: if the local
-//!   resolver returns an in-China IP the domain is treated as domestic and left
-//!   on the direct path; otherwise the clean upstream's answer is trusted and
-//!   routed through the tunnel.
-//! * [`ExcludeList`] — destination addresses that must **never** be routed
-//!   into the tun. Loaded from an external CIDR file (see
-//!   [`ExcludeList::load`]); anything matching stays on the direct path.
+//! A [`ChnRoute`] is the set of IPv4 ranges allocated to China (the classic
+//! `chnroute.txt` derived from APNIC delegations). chinadns mode uses it to
+//! decide whether a DNS answer points at a domestic address: if the local
+//! resolver returns an in-China IP the domain is treated as domestic and left on
+//! the direct path; otherwise the clean upstream's answer is trusted and routed
+//! through the tunnel.
 //!
 //! # File format
 //!
-//! One CIDR per line, e.g. `1.0.1.0/24` or `8.8.8.8/32`. Blank lines, `#`
-//! comments (whole-line or trailing), and a bare IPv4 address (treated as
-//! `/32`) are accepted. Malformed lines are skipped. Ranges are merged on load,
-//! so lookups are a binary search over a compact, sorted, non-overlapping set.
-//!
-//! ```text
-//! # exclude.txt — one CIDR per line
-//! 8.8.8.8/32
-//! 1.1.1.0/24        # trailing comment
-//! 10.0.0.0/8
-//! ```
+//! One CIDR per line, e.g. `1.0.1.0/24`. Blank lines and `#` comments are
+//! ignored. Ranges are merged on load, so lookups are a binary search over a
+//! compact, sorted, non-overlapping set.
 
 use std::net::Ipv4Addr;
 use std::path::Path;
 
-use log::warn;
-
-/// A merged, sorted set of IPv4 ranges (inclusive `[start, end]` as `u32`).
-///
-/// Used for the China route table; [`ExcludeList`] is a thin wrapper with the
-/// same lookup semantics but a different meaning at the call site.
+/// A merged, sorted set of China IPv4 ranges (inclusive `[start, end]` as
+/// `u32`).
 #[derive(Debug, Default, Clone)]
 pub struct ChnRoute {
     ranges: Vec<(u32, u32)>,
@@ -50,8 +33,15 @@ impl ChnRoute {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let (ranges, _) = parse_lines(lines);
-        Self { ranges }
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for line in lines {
+            if let Some(r) = parse_cidr(line.as_ref()) {
+                ranges.push(r);
+            }
+        }
+        Self {
+            ranges: merge(ranges),
+        }
     }
 
     /// Load a route table from a newline-delimited CIDR file.
@@ -78,111 +68,145 @@ impl ChnRoute {
         self.ranges.is_empty()
     }
 
-    /// Whether `ip` falls inside any range of this table.
+    /// Whether `ip` falls inside any China range.
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        range_contains(&self.ranges, ip)
+        let v = u32::from(ip);
+        // Find the last range whose start <= v, then check its end.
+        match self.ranges.binary_search_by(|&(start, _)| start.cmp(&v)) {
+            Ok(_) => true, // v is exactly a range start
+            Err(0) => false,
+            Err(idx) => {
+                let (_, end) = self.ranges[idx - 1];
+                v <= end
+            }
+        }
+    }
+
+    /// Return the minimal set of CIDR prefixes covering every IPv4 address
+    /// **outside** this table, minus `extra_deny`.
+    ///
+    /// Used by `chnroute` mode: installing the result as tunnel routes sends
+    /// all non-China traffic into the tun by destination IP, without waiting
+    /// for a DNS lookup, while China addresses (and anything in `extra_deny`)
+    /// stay on the direct path. The result is sorted and non-overlapping.
+    ///
+    /// Callers must supply the addresses that may never be tunnelled in
+    /// `extra_deny` (see [`protected_v4_cidrs`]); an empty table with no deny
+    /// ranges would otherwise yield `0.0.0.0/0`.
+    pub fn complement_prefixes(&self, extra_deny: &[(Ipv4Addr, u8)]) -> Vec<(Ipv4Addr, u8)> {
+        let mut ranges = self.ranges.clone();
+        for &(addr, prefix) in extra_deny {
+            if let Some(r) = cidr_to_range(addr, prefix) {
+                ranges.push(r);
+            }
+        }
+        let gaps = invert(&merge(ranges));
+        let mut out = Vec::new();
+        for (start, end) in gaps {
+            out.extend(range_to_cidrs(start, end));
+        }
+        out
     }
 }
 
-/// A set of destination IPv4 CIDRs that must never be tunneled.
+/// IPv4 ranges that must **never** be routed into the tun.
 ///
-/// Loaded from an external file via [`ExcludeList::load`]; one CIDR per line.
-/// The server's own address is *always* excluded separately by
-/// [`crate::policy::route::TunRouter`] — this list is an additional,
-/// operator-supplied set that is unioned with it, never a replacement.
-#[derive(Debug, Default, Clone)]
-pub struct ExcludeList {
-    ranges: Vec<(u32, u32)>,
+/// Without these, the complement of a China route table would also contain
+/// loopback, the LAN carrying the encrypted datagrams to the server,
+/// link-local and multicast space. Installing those into the tun either breaks
+/// local networking or feeds the client's own VPN traffic back into the tunnel
+/// (an amplification loop). The server address is added separately at runtime
+/// because it is not known here.
+pub fn protected_v4_cidrs() -> Vec<(Ipv4Addr, u8)> {
+    vec![
+        (Ipv4Addr::new(0, 0, 0, 0), 8),      // "this" network
+        (Ipv4Addr::new(10, 0, 0, 0), 8),     // RFC1918 (also the default TUN subnet)
+        (Ipv4Addr::new(100, 64, 0, 0), 10),  // CGNAT / carrier-grade NAT
+        (Ipv4Addr::new(127, 0, 0, 0), 8),    // loopback
+        (Ipv4Addr::new(169, 254, 0, 0), 16), // link-local
+        (Ipv4Addr::new(172, 16, 0, 0), 12),  // RFC1918
+        (Ipv4Addr::new(192, 168, 0, 0), 16), // RFC1918
+        (Ipv4Addr::new(198, 18, 0, 0), 15),  // benchmarking
+        (Ipv4Addr::new(224, 0, 0, 0), 4),    // multicast
+        (Ipv4Addr::new(240, 0, 0, 0), 4),    // reserved (incl. 255.255.255.255)
+    ]
 }
 
-impl ExcludeList {
-    /// Build an exclude list from an iterator of CIDR lines.
-    ///
-    /// Blank lines / comments are ignored and malformed lines are skipped,
-    /// exactly like [`ChnRoute::from_lines`].
-    pub fn from_lines<I, S>(lines: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let (ranges, _) = parse_lines(lines);
-        Self { ranges }
-    }
-
-    /// Load an exclude list from a newline-delimited CIDR file.
-    ///
-    /// This is the "external import" entry point. Unlike
-    /// [`ChnRoute::load`], it warns about malformed, non-comment lines: a typo
-    /// in an exclude list silently *un*-excludes an address, so it must be
-    /// visible at startup rather than discovered as unexpected tunnelled
-    /// traffic. A missing/unreadable file is still a hard error.
-    pub fn load(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let path = path.as_ref();
-        let text = std::fs::read_to_string(path)?;
-        let (ranges, skipped) = parse_lines(text.lines());
-        if skipped > 0 {
-            warn!(
-                "exclude list {}: skipped {skipped} malformed line(s); \
-                 those addresses will NOT be excluded",
-                path.display()
-            );
-        }
-        Ok(Self { ranges })
-    }
-
-    /// Number of merged CIDR ranges in the list.
-    pub fn len(&self) -> usize {
-        self.ranges.len()
-    }
-
-    /// Whether the list has no ranges.
-    pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty()
-    }
-
-    /// Whether `ip` is excluded, i.e. falls inside any imported CIDR.
-    pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        range_contains(&self.ranges, ip)
-    }
-}
-
-/// Parse CIDR lines into merged ranges, also reporting how many non-comment
-/// lines failed to parse.
-fn parse_lines<I, S>(lines: I) -> (Vec<(u32, u32)>, usize)
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    let mut skipped = 0usize;
-    for line in lines {
-        let raw = line.as_ref();
-        // Whole-line comment or blank: ignore without counting as an error.
-        let code = raw.split('#').next().unwrap_or("").trim();
-        if code.is_empty() {
-            continue;
-        }
-        match parse_cidr(code) {
-            Some(r) => ranges.push(r),
-            None => skipped += 1,
-        }
-    }
-    (merge(ranges), skipped)
-}
-
-/// Parse one `a.b.c.d/len` line (or a bare `a.b.c.d`, meaning `/32`) into an
-/// inclusive `[start, end]` u32 range.
-fn parse_cidr(line: &str) -> Option<(u32, u32)> {
-    let line = line.trim();
-    if line.is_empty() {
+/// Convert a CIDR into an inclusive `[start, end]` `u32` range.
+fn cidr_to_range(addr: Ipv4Addr, prefix: u8) -> Option<(u32, u32)> {
+    if prefix > 32 {
         return None;
     }
-    let (addr, len) = match line.split_once('/') {
-        Some((a, l)) => (a, l.trim().parse::<u32>().ok()?),
-        // Bare address is a convenience shorthand for a /32 host route.
-        None => (line, 32),
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
     };
+    let start = u32::from(addr) & mask;
+    Some((start, start | !mask))
+}
+
+/// Complement of a sorted, merged range list: the gaps between ranges.
+fn invert(merged: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    let mut next: u64 = 0;
+    for &(start, end) in merged {
+        let s = start as u64;
+        let e = end as u64;
+        if s > next {
+            out.push((next as u32, (s - 1) as u32));
+        }
+        if e >= u32::MAX as u64 {
+            return out;
+        }
+        if e + 1 > next {
+            next = e + 1;
+        }
+    }
+    if next <= u32::MAX as u64 {
+        out.push((next as u32, u32::MAX));
+    }
+    out
+}
+
+/// Split one inclusive range into the fewest possible CIDR prefixes.
+///
+/// At each step take the largest power-of-two block that is aligned at the
+/// current address and fits in what remains. Arithmetic is done in `u64` so a
+/// block covering the whole space (`0.0.0.0/0`) cannot overflow `u32`.
+fn range_to_cidrs(start: u32, end: u32) -> Vec<(Ipv4Addr, u8)> {
+    let mut out = Vec::new();
+    let mut cur = start as u64;
+    let last = end as u64;
+    while cur <= last {
+        let align = if cur == 0 {
+            32
+        } else {
+            cur.trailing_zeros().min(32)
+        };
+        let mut size = 1u64 << align;
+        while size > last - cur + 1 {
+            size >>= 1;
+        }
+        let prefix = 32u8 - size.trailing_zeros() as u8;
+        out.push((Ipv4Addr::from(cur as u32), prefix));
+        cur += size;
+        if cur > u32::MAX as u64 {
+            break;
+        }
+    }
+    out
+}
+
+/// Parse one `a.b.c.d/len` line into an inclusive `[start, end]` u32 range.
+fn parse_cidr(line: &str) -> Option<(u32, u32)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (addr, len) = line.split_once('/')?;
     let base = u32::from(addr.trim().parse::<Ipv4Addr>().ok()?);
+    let len: u32 = len.trim().parse().ok()?;
     if len > 32 {
         return None;
     }
@@ -210,20 +234,6 @@ fn merge(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
         out.push((start, end));
     }
     out
-}
-
-/// Binary-search membership over merged, non-overlapping ranges.
-fn range_contains(ranges: &[(u32, u32)], ip: Ipv4Addr) -> bool {
-    let v = u32::from(ip);
-    // Find the last range whose start <= v, then check its end.
-    match ranges.binary_search_by(|&(start, _)| start.cmp(&v)) {
-        Ok(_) => true, // v is exactly a range start
-        Err(0) => false,
-        Err(idx) => {
-            let (_, end) = ranges[idx - 1];
-            v <= end
-        }
-    }
 }
 
 #[cfg(test)]
@@ -284,72 +294,79 @@ mod tests {
         assert!(r.contains(ip("123.45.67.89")));
     }
 
-    #[test]
-    fn exclude_list_accepts_single_host_cidr() {
-        // The format asked for: one CIDR per line, e.g. 8.8.8.8/32.
-        let x = ExcludeList::from_lines(["8.8.8.8/32"]);
-        assert_eq!(x.len(), 1);
-        assert!(x.contains(ip("8.8.8.8")));
-        assert!(!x.contains(ip("8.8.8.7")));
-        assert!(!x.contains(ip("8.8.8.9")));
-        assert!(!x.contains(ip("8.8.4.4")));
+    /// Whether `addr` is covered by any prefix in the list.
+    fn covered(prefixes: &[(Ipv4Addr, u8)], addr: Ipv4Addr) -> bool {
+        let v = u32::from(addr);
+        prefixes.iter().any(|&(base, len)| {
+            let (s, e) = cidr_to_range(base, len).unwrap();
+            v >= s && v <= e
+        })
     }
 
     #[test]
-    fn exclude_list_merges_subnets_and_ignores_comments() {
-        let x = ExcludeList::from_lines([
-            "# exclude.txt",
-            "",
-            "10.0.0.0/8",
-            "10.1.0.0/16", // fully inside the /8 -> merged away
-            "192.168.1.0/24   # LAN",
-            "1.1.1.1", // bare address shorthand == /32
-        ]);
-        assert_eq!(x.len(), 3);
-        assert!(x.contains(ip("10.255.255.255")));
-        assert!(x.contains(ip("192.168.1.42")));
-        assert!(!x.contains(ip("192.168.2.1")));
-        assert!(x.contains(ip("1.1.1.1")));
-        assert!(!x.contains(ip("1.1.1.2")));
+    fn range_to_cidrs_splits_minimally() {
+        // Whole space is a single /0 and must not overflow.
+        assert_eq!(range_to_cidrs(0, u32::MAX), vec![(ip("0.0.0.0"), 0)]);
+        // An aligned /24.
+        assert_eq!(
+            range_to_cidrs(u32::from(ip("1.1.1.0")), u32::from(ip("1.1.1.255"))),
+            vec![(ip("1.1.1.0"), 24)]
+        );
+        // Unaligned start forces a descending split: 1.1.1.1 .. 1.1.1.8.
+        let got = range_to_cidrs(u32::from(ip("1.1.1.1")), u32::from(ip("1.1.1.8")));
+        assert_eq!(got.len(), 4);
+        for &(base, len) in &got {
+            let (s, _) = cidr_to_range(base, len).unwrap();
+            assert_eq!(s, u32::from(base), "prefix must be a network address");
+        }
     }
 
     #[test]
-    fn exclude_list_counts_malformed_lines() {
-        let (ranges, skipped) = parse_lines([
-            "8.8.8.8/32",
-            "not-a-cidr",
-            "999.1.1.1/24",
-            "1.2.3.4/33",
-            "# only a comment",
-            "  ",
-        ]);
-        assert_eq!(ranges.len(), 1);
-        assert_eq!(skipped, 3);
+    fn invert_handles_empty_and_full() {
+        assert_eq!(invert(&[]), vec![(0, u32::MAX)]);
+        assert!(invert(&[(0, u32::MAX)]).is_empty());
+        assert_eq!(invert(&[(100, 200)]), vec![(0, 99), (201, u32::MAX)]);
     }
 
     #[test]
-    fn exclude_list_full_space() {
-        let x = ExcludeList::from_lines(["0.0.0.0/0"]);
-        assert!(x.contains(ip("0.0.0.0")));
-        assert!(x.contains(ip("8.8.8.8")));
-        assert!(x.contains(ip("255.255.255.255")));
+    fn complement_excludes_china_and_deny_but_covers_the_rest() {
+        let china = ChnRoute::from_lines(["1.0.1.0/24", "114.114.114.0/24"]);
+        let mut deny = protected_v4_cidrs();
+        deny.push((ip("203.0.113.5"), 32)); // stand-in for the VPN server IP
+
+        let prefixes = china.complement_prefixes(&deny);
+        assert!(!prefixes.is_empty());
+        assert!(!covered(&prefixes, ip("1.0.1.7")), "China IP must stay direct");
+        assert!(!covered(&prefixes, ip("114.114.114.114")));
+        assert!(!covered(&prefixes, ip("192.168.1.1")), "LAN must stay direct");
+        assert!(!covered(&prefixes, ip("127.0.0.1")), "loopback must stay direct");
+        assert!(!covered(&prefixes, ip("203.0.113.5")), "server IP must stay direct");
+        assert!(covered(&prefixes, ip("8.8.8.8")), "foreign IP must be tunnelled");
+        assert!(covered(&prefixes, ip("1.1.1.1")));
+        assert!(covered(&prefixes, ip("8.8.4.4")));
+        assert!(covered(&prefixes, ip("1.0.0.1")));
+        assert!(covered(&prefixes, ip("1.0.2.0")));
+
+        for &(base, len) in &prefixes {
+            assert!(len <= 32);
+            let (s, _) = cidr_to_range(base, len).unwrap();
+            assert_eq!(s, u32::from(base));
+        }
     }
 
     #[test]
-    fn exclude_list_load_from_file() {
-        // Exercises the external-import path end to end.
-        let mut path = std::env::temp_dir();
-        path.push(format!("shadowvpn-exclude-test-{}.txt", std::process::id()));
-        std::fs::write(
-            &path,
-            "# one CIDR per line\n8.8.8.8/32\n1.1.1.0/24\n\nbroken line\n",
-        )
-        .unwrap();
-        let x = ExcludeList::load(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(x.len(), 2);
-        assert!(x.contains(ip("8.8.8.8")));
-        assert!(x.contains(ip("1.1.1.200")));
-        assert!(!x.contains(ip("1.1.2.1")));
+    fn complement_of_full_table_is_empty() {
+        let china = ChnRoute::from_lines(["0.0.0.0/0"]);
+        assert!(china.complement_prefixes(&protected_v4_cidrs()).is_empty());
+    }
+
+    #[test]
+    fn cidr_to_range_rejects_bad_prefix() {
+        assert_eq!(cidr_to_range(ip("0.0.0.0"), 0), Some((0, u32::MAX)));
+        assert_eq!(
+            cidr_to_range(ip("8.8.8.8"), 32),
+            Some((u32::from(ip("8.8.8.8")), u32::from(ip("8.8.8.8"))))
+        );
+        assert_eq!(cidr_to_range(ip("8.8.8.8"), 33), None);
     }
 }

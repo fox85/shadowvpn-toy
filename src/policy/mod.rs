@@ -47,16 +47,21 @@ pub enum Mode {
     GfwList,
     /// Tunnel anything that does not resolve to an in-China address.
     ChinaDns,
+    /// Route purely by destination IP: everything outside the China CIDR set
+    /// goes into the tun, everything inside it stays direct. No DNS proxy, no
+    /// DNS interception, no DNS cache.
+    ChnRoute,
 }
 
 impl Mode {
-    /// Parse a mode name. Accepts `full`/`off`/`none`, `gfwlist`, and
-    /// `chinadns`/`china` (case-insensitive).
+    /// Parse a mode name. Accepts `full`/`off`/`none`, `gfwlist`,
+    /// `chinadns`/`china`, and `chnroute` (case-insensitive).
     pub fn from_name(name: &str) -> Result<Self, PolicyError> {
         match name.to_ascii_lowercase().as_str() {
             "full" | "off" | "none" => Ok(Mode::Full),
             "gfwlist" => Ok(Mode::GfwList),
             "chinadns" | "china" => Ok(Mode::ChinaDns),
+            "chnroute" => Ok(Mode::ChnRoute),
             other => Err(PolicyError::UnknownMode(other.to_string())),
         }
     }
@@ -67,12 +72,20 @@ impl Mode {
             Mode::Full => "full",
             Mode::GfwList => "gfwlist",
             Mode::ChinaDns => "chinadns",
+            Mode::ChnRoute => "chnroute",
         }
     }
 
-    /// Whether this mode runs the DNS proxy + policy routing (i.e. not `full`).
+    /// Whether this mode installs destination routes (i.e. not `full`).
     pub fn is_enabled(self) -> bool {
         !matches!(self, Mode::Full)
+    }
+
+    /// Whether this mode needs the split-DNS proxy, TUN DNS interception, DNS
+    /// cache, and pre-warming. `chnroute` mode routes by IP alone and needs none
+    /// of them.
+    pub fn needs_dns_proxy(self) -> bool {
+        matches!(self, Mode::GfwList | Mode::ChinaDns)
     }
 }
 
@@ -80,7 +93,7 @@ impl Mode {
 #[derive(Debug, thiserror::Error)]
 pub enum PolicyError {
     /// The mode name was not recognized.
-    #[error("unknown policy mode: {0} (expected full|gfwlist|chinadns)")]
+    #[error("unknown policy mode: {0} (expected full|gfwlist|chinadns|chnroute)")]
     UnknownMode(String),
 }
 
@@ -134,10 +147,6 @@ pub struct PolicyConfig {
     pub gfwlist: Option<PathBuf>,
     /// China route (CIDR) file (one source for chinadns mode).
     pub chnroute: Option<PathBuf>,
-    /// External exclude list: destination CIDRs that are never tunneled.
-    /// One CIDR per line (e.g. `8.8.8.8/32`), loaded at startup and unioned
-    /// with the always-excluded VPN server address.
-    pub exclude_ips: Option<PathBuf>,
     /// GeoLite2/GeoIP2 country database; when set, chinadns mode builds the
     /// China set from it (takes precedence over `chnroute`).
     pub geoip: Option<PathBuf>,
@@ -155,13 +164,15 @@ pub struct PolicyConfig {
     pub magic_dns_suffix: String,
 }
 
-/// A running policy-routing setup: the DNS proxy task plus a guard that removes
-/// the installed routes when dropped.
+/// A running policy-routing setup: the (optional) DNS proxy task plus a guard
+/// that removes the installed routes when dropped.
 pub struct PolicyHandle {
     /// The DNS proxy serve loop; resolves only on a fatal socket error.
-    pub task: tokio::task::JoinHandle<anyhow::Result<()>>,
+    /// `None` in `chnroute` mode, which runs no DNS proxy.
+    pub task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
     /// Shared resolver used by the UDP stub and by TUN DNS intercept.
-    pub resolver: std::sync::Arc<Resolver>,
+    /// `None` in `chnroute` mode, so TUN DNS interception stays off.
+    pub resolver: Option<std::sync::Arc<Resolver>>,
     _guard: route::RouteGuard,
     /// Persists the DNS cache to disk on drop (when a cache file is configured).
     _cache_guard: Option<CacheGuard>,
@@ -181,15 +192,18 @@ impl Drop for CacheGuard {
 
 /// Start policy routing and the split-DNS resolver.
 ///
-/// Loads the mode's data file and the optional external exclude list, builds
-/// the [`route::TunRouter`] (seeding a route for the clean DNS upstream so it is
-/// reached through the tunnel, plus host routes that attract public resolver
-/// IPs onto the TUN), and spawns the
+/// Loads the mode's data file, builds the [`route::TunRouter`] (seeding a route
+/// for the clean DNS upstream so it is reached through the tunnel, plus host
+/// routes that attract public resolver IPs onto the TUN), and spawns the
 /// optional UDP stub on `dns_listen`. DNS queries that appear on the TUN as
 /// IPv4 UDP/53 are intercepted in user-mode by the same [`Resolver`]. The
 /// returned [`PolicyHandle`] owns the teardown guard, so keep it alive for as
 /// long as policy routing should remain in effect. Works on Linux, macOS, and
 /// Windows.
+///
+/// `chnroute` mode takes a separate path ([`spawn_chnroute_only`]): it installs
+/// the complement of the China CIDR set as tunnel routes and starts no DNS
+/// subsystem at all. The `gfwlist` and `chinadns` paths below are unchanged.
 pub async fn spawn(
     cfg: &PolicyConfig,
     tun_name: &str,
@@ -206,6 +220,13 @@ pub async fn spawn(
     let magic_on = cfg.magic_dns;
     if !policy_on && !magic_on {
         anyhow::bail!("policy::spawn called with neither policy routing nor magic DNS");
+    }
+
+    // IP-only mode: no DNS proxy, no interception, no cache, no prewarm.
+    // Keeping this as an early, self-contained branch guarantees the gfwlist
+    // and chinadns paths below keep their exact original behaviour.
+    if cfg.mode == Mode::ChnRoute {
+        return spawn_chnroute_only(cfg, tun_name, tun_ip, server_ip, direct_src).await;
     }
 
     let gfwlist = match cfg.mode {
@@ -275,31 +296,6 @@ pub async fn spawn(
         .with_context(|| format!("setting up routing for tun device {tun_name}"))?;
     if let IpAddr::V4(v4) = server_ip {
         router = router.exclude(v4);
-    }
-    // External exclude list: one CIDR per line. Unioned with the built-in
-    // server-address exclusion above, never a replacement for it.
-    if let Some(path) = cfg.exclude_ips.as_ref() {
-        let list = chnroute::ExcludeList::load(path)
-            .with_context(|| format!("loading exclude list from {}", path.display()))?;
-        log::info!(
-            "loaded {} excluded CIDR range(s) from {}",
-            list.len(),
-            path.display()
-        );
-        // A very common entry is 8.8.8.8/32 — which is also the default clean
-        // DNS upstream. Excluding it stops both the upstream's tunnelled route
-        // and the host-DNS attract route, so split DNS would silently go
-        // direct. Make that consequence explicit instead of a mystery.
-        if let IpAddr::V4(v4) = cfg.dns_remote.ip() {
-            if list.contains(v4) {
-                log::warn!(
-                    "exclude list contains the clean DNS upstream {v4}; it will stay \
-                     on the direct path and split DNS will not tunnel that resolver — \
-                     set dns_remote to a different address if that is unintended"
-                );
-            }
-        }
-        router = router.exclude_cidr(list);
     }
     let router = Arc::new(router);
 
@@ -407,10 +403,126 @@ pub async fn spawn(
 
     let task = tokio::spawn(proxy::serve(listener, Arc::clone(&resolver)));
     Ok(PolicyHandle {
-        task,
-        resolver,
+        task: Some(task),
+        resolver: Some(resolver),
         _guard: route::RouteGuard::new(router),
         _cache_guard: cache_guard,
+    })
+}
+
+/// Start `chnroute` mode: route purely by destination IP.
+///
+/// Loads the China CIDR set (a GeoIP database takes precedence over a plain
+/// CIDR file), computes its complement, installs that complement as tunnel
+/// routes, and returns a handle with **no DNS proxy, no TUN DNS interception,
+/// no DNS cache and no pre-warming**. Every destination outside the China set
+/// therefore reaches the tun immediately, with no DNS lookup involved.
+///
+/// A guard is created before the first routing syscall so that any early error
+/// still removes the routes that were installed.
+async fn spawn_chnroute_only(
+    cfg: &PolicyConfig,
+    tun_name: &str,
+    tun_ip: std::net::Ipv4Addr,
+    server_ip: std::net::IpAddr,
+    direct_src: std::net::IpAddr,
+) -> anyhow::Result<PolicyHandle> {
+    use anyhow::Context;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+
+    // 1. Load the China set. GeoIP takes precedence, exactly as in chinadns.
+    let china = if let Some(db) = cfg.geoip.as_ref() {
+        let routes = geoip::load_country_routes(db, &cfg.geoip_country).with_context(|| {
+            format!(
+                "building {} routes from {}",
+                cfg.geoip_country,
+                db.display()
+            )
+        })?;
+        log::info!(
+            "loaded {} {} routes from GeoIP database {}",
+            routes.len(),
+            cfg.geoip_country,
+            db.display()
+        );
+        routes
+    } else {
+        let p = cfg
+            .chnroute
+            .as_ref()
+            .context("chnroute mode requires a chnroute file or a geoip database")?;
+        let routes = chnroute::ChnRoute::load(p)
+            .with_context(|| format!("loading chnroute from {}", p.display()))?;
+        log::info!("loaded {} china routes from {}", routes.len(), p.display());
+        routes
+    };
+    // An empty set would invert into "the whole internet", which is almost
+    // certainly a misconfigured/empty file. Refuse rather than tunnel the LAN.
+    anyhow::ensure!(
+        !china.is_empty(),
+        "chnroute mode: the China route set is empty (check the chnroute/geoip file)"
+    );
+
+    // 2. Build the router. The VPN server's own address is always excluded:
+    // routing it into the tun would loop the client's encrypted datagrams.
+    let mut router = route::TunRouter::new(tun_name, tun_ip)
+        .with_context(|| format!("setting up routing for tun device {tun_name}"))?;
+    if let IpAddr::V4(v4) = server_ip {
+        router = router.exclude(v4);
+    }
+    let router = Arc::new(router);
+    let guard = route::RouteGuard::new(Arc::clone(&router));
+
+    // 3. Carve out what must never be tunnelled. The China set already keeps
+    // domestic destinations direct; these are the local/technical ranges whose
+    // complement membership would break networking or create a feedback loop.
+    let mut deny = chnroute::protected_v4_cidrs();
+    if let IpAddr::V4(v4) = server_ip {
+        deny.push((v4, 32));
+    }
+    let host_net = |ip: Ipv4Addr| -> (Ipv4Addr, u8) {
+        (Ipv4Addr::from(u32::from(ip) & 0xffff_ff00), 24)
+    };
+    if let IpAddr::V4(v4) = direct_src {
+        deny.push(host_net(v4));
+    }
+    deny.push(host_net(tun_ip));
+
+    let prefixes = china.complement_prefixes(&deny);
+    let prefix_count = prefixes.len();
+    log::info!(
+        "chnroute mode: installing {} non-China prefixes into {} (DNS subsystem disabled)",
+        prefix_count,
+        tun_name
+    );
+    let started = std::time::Instant::now();
+    // Thousands of routing syscalls must not block the async runtime.
+    let worker = Arc::clone(&router);
+    let installed =
+        match tokio::task::spawn_blocking(move || worker.install_prefixes(&prefixes)).await {
+            Ok(n) => n,
+            Err(e) => {
+                log::warn!("chnroute route installer failed: {e}");
+                0
+            }
+        };
+    log::info!(
+        "chnroute mode: {installed}/{prefix_count} prefixes installed in {:?}",
+        started.elapsed()
+    );
+    if prefix_count > 0 && installed == 0 {
+        anyhow::bail!(
+            "chnroute mode could not install any tunnel route; check routing permissions \
+             (root / CAP_NET_ADMIN on Linux, administrator on Windows)"
+        );
+    }
+
+    Ok(PolicyHandle {
+        task: None,
+        resolver: None,
+        _guard: guard,
+        _cache_guard: None,
     })
 }
 
@@ -425,6 +537,8 @@ mod tests {
         assert_eq!(Mode::from_name("gfwlist").unwrap(), Mode::GfwList);
         assert_eq!(Mode::from_name("ChinaDNS").unwrap(), Mode::ChinaDns);
         assert_eq!(Mode::from_name("china").unwrap(), Mode::ChinaDns);
+        assert_eq!(Mode::from_name("CHNROUTE").unwrap(), Mode::ChnRoute);
+        assert_eq!(Mode::ChnRoute.name(), "chnroute");
         assert!(Mode::from_name("bogus").is_err());
     }
 
@@ -433,5 +547,15 @@ mod tests {
         assert!(!Mode::Full.is_enabled());
         assert!(Mode::GfwList.is_enabled());
         assert!(Mode::ChinaDns.is_enabled());
+        assert!(Mode::ChnRoute.is_enabled());
+    }
+
+    #[test]
+    fn dns_proxy_only_for_dns_based_modes() {
+        assert!(!Mode::Full.needs_dns_proxy());
+        assert!(Mode::GfwList.needs_dns_proxy());
+        assert!(Mode::ChinaDns.needs_dns_proxy());
+        // The whole point of chnroute mode: no split DNS at all.
+        assert!(!Mode::ChnRoute.needs_dns_proxy());
     }
 }

@@ -211,6 +211,10 @@ impl Resolver {
                 let name = dns::question_name(query);
                 self.decide_chinadns(query, name.as_deref()).await?
             }
+            // chnroute mode never constructs a Resolver (it routes by IP), but
+            // the match must be exhaustive. If one is ever built, do not run
+            // split-DNS logic on its behalf.
+            Mode::ChnRoute => return None,
         };
 
         self.tunnel(&decided.tunnel_ips);

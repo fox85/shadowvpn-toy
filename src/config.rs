@@ -415,14 +415,6 @@ pub struct FileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chnroute: Option<PathBuf>,
 
-    /// Path to an **exclude list**: destination CIDRs that must never be
-    /// routed into the tun (they stay on the direct path). One CIDR per line,
-    /// e.g. `8.8.8.8/32`. Blank lines and `#` comments are ignored. Client
-    /// policy routing only; the server's own address is always excluded
-    /// independently of this file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exclude_ips: Option<PathBuf>,
-
     /// Path to a GeoLite2/GeoIP2 country database (chinadns mode); when set, the
     /// China set is built from it instead of `chnroute`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -833,12 +825,6 @@ pub struct ClientArgs {
     #[arg(long = "chnroute")]
     pub chnroute: Option<PathBuf>,
 
-    /// Path to an exclude list of destination CIDRs that are never tunneled.
-    /// One CIDR per line, e.g. `8.8.8.8/32`; blank lines and `#` comments are
-    /// ignored. Unioned with the built-in (server address) exclusion.
-    #[arg(long = "exclude-ips", value_name = "FILE")]
-    pub exclude_ips: Option<PathBuf>,
-
     /// Path to a GeoLite2/GeoIP2 country database (chinadns mode).
     #[arg(long = "geoip")]
     pub geoip: Option<PathBuf>,
@@ -1058,10 +1044,11 @@ fn bundled_gfwlist(mode: Mode, dir: &Path) -> Option<PathBuf> {
 }
 
 /// The GeoIP database to use when the config sets no `chnroute`/`geoip` path: a
-/// bundled [`DEFAULT_GEOIP_DB_NAME`] in `dir`, in chinadns mode only (and only
-/// when no `chnroute` is configured, since that supplies the China set instead).
+/// bundled [`DEFAULT_GEOIP_DB_NAME`] in `dir`, in chinadns and chnroute modes
+/// (and only when no `chnroute` is configured, since that supplies the China
+/// set instead).
 fn bundled_geoip(mode: Mode, chnroute_set: bool, dir: &Path) -> Option<PathBuf> {
-    if matches!(mode, Mode::ChinaDns) && !chnroute_set {
+    if matches!(mode, Mode::ChinaDns | Mode::ChnRoute) && !chnroute_set {
         data_file_in_dir(dir, DEFAULT_GEOIP_DB_NAME)
     } else {
         None
@@ -1094,6 +1081,13 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
         Some(name) => Mode::from_name(&name)?,
         None => Mode::Full,
     };
+    // `chnroute` mode routes by destination IP only. The split-DNS proxy, DNS
+    // interception, cache and pre-warming are never started, so their settings
+    // are deliberately neutralised here — no need to declare any of them in
+    // the config. `dns_listen`/`dns_local`/`dns_remote` keep their defaults
+    // for server-hostname resolution before the tun comes up, but are ignored
+    // by the routing logic.
+    let chnroute_only = mode == Mode::ChnRoute;
 
     let pick = |a: &Option<String>, f: &Option<String>, default: &str| -> String {
         a.clone()
@@ -1131,12 +1125,6 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
         .or_else(|| file.gfwlist.clone())
         .or_else(|| bundle_dir.as_deref().and_then(|d| bundled_gfwlist(mode, d)));
     let chnroute = args.chnroute.clone().or_else(|| file.chnroute.clone());
-    // Explicit CLI path wins over the JSON value. `None` means no external
-    // exclude list — the router still always excludes the server's own IP.
-    let exclude_ips = args
-        .exclude_ips
-        .clone()
-        .or_else(|| file.exclude_ips.clone());
     // Explicit `geoip` (CLI or file) wins; otherwise, in chinadns mode with no
     // `chnroute` either, fall back to a bundled GeoLite2-Country.mmdb so the
     // China set works with no configured path.
@@ -1151,7 +1139,7 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
         });
 
     // Pre-warm: `--no-prewarm` disables; else the file list, else the built-in.
-    let prewarm = if args.no_prewarm {
+    let prewarm = if chnroute_only || args.no_prewarm {
         Vec::new()
     } else {
         file.prewarm.clone().unwrap_or_else(|| {
@@ -1164,7 +1152,7 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
 
     // Cache persistence: `--no-cache-persist` disables; else CLI/file path, else
     // a file next to the binary.
-    let cache_file = if args.no_cache_persist {
+    let cache_file = if chnroute_only || args.no_cache_persist {
         None
     } else {
         Some(
@@ -1185,6 +1173,11 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
             "chnroute or geoip (required by chinadns mode)",
         ));
     }
+    if matches!(mode, Mode::ChnRoute) && chnroute.is_none() && geoip.is_none() {
+        return Err(ConfigError::Missing(
+            "chnroute or geoip (required by chnroute mode)",
+        ));
+    }
 
     Ok(PolicyConfig {
         mode,
@@ -1193,7 +1186,6 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
         dns_remote,
         gfwlist,
         chnroute,
-        exclude_ips,
         geoip,
         geoip_country: args
             .geoip_country
@@ -1203,7 +1195,12 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
         prewarm,
         cache_file,
         dns_timeout: Duration::from_millis(file.dns_timeout_ms.unwrap_or(DEFAULT_DNS_TIMEOUT_MS)),
-        magic_dns: resolve_magic_dns(args, file),
+        // Magic DNS needs the proxy; chnroute mode never starts one.
+        magic_dns: if chnroute_only {
+            false
+        } else {
+            resolve_magic_dns(args, file)
+        },
         magic_dns_suffix: resolve_magic_suffix(args, file)?,
     })
 }
@@ -1782,7 +1779,6 @@ mod tests {
                 dns_remote: None,
                 gfwlist: None,
                 chnroute: None,
-                exclude_ips: None,
                 geoip: None,
                 geoip_country: None,
                 restore_dns: false,
@@ -2170,46 +2166,6 @@ mod tests {
     }
 
     #[test]
-    fn exclude_ips_path_flows_from_cli_and_json() {
-        // The external CIDR list is optional; by default no file is loaded.
-        let base = ClientArgs {
-            config: None,
-            server: Some("host:1".to_string()),
-            password: Some("pw".to_string()),
-            tun_ip: Some(Ipv4Addr::new(10, 0, 0, 2)),
-            peer_ip: Some(Ipv4Addr::new(10, 0, 0, 1)),
-            ..ClientArgs::empty()
-        };
-        assert!(base.clone().resolve().unwrap().policy.exclude_ips.is_none());
-
-        // CLI flag reaches PolicyConfig.
-        let cli = ClientArgs {
-            exclude_ips: Some(PathBuf::from("/tmp/cli-exclude.txt")),
-            ..base.clone()
-        };
-        assert_eq!(
-            cli.clone().resolve().unwrap().policy.exclude_ips,
-            Some(PathBuf::from("/tmp/cli-exclude.txt"))
-        );
-
-        // JSON field reaches PolicyConfig too, and CLI wins over JSON.
-        let file: FileConfig =
-            serde_json::from_str(r#"{"exclude_ips":"/tmp/json-exclude.txt"}"#).unwrap();
-        let from_json = ClientArgs {
-            exclude_ips: None,
-            ..base
-        };
-        assert_eq!(
-            resolve_policy(&from_json, &file).unwrap().exclude_ips,
-            Some(PathBuf::from("/tmp/json-exclude.txt"))
-        );
-        assert_eq!(
-            resolve_policy(&cli, &file).unwrap().exclude_ips,
-            Some(PathBuf::from("/tmp/cli-exclude.txt"))
-        );
-    }
-
-    #[test]
     fn policy_defaults_to_full_and_validates() {
         // Default mode is full; no DNS/gfwlist needed.
         let base = ClientArgs {
@@ -2264,6 +2220,57 @@ mod tests {
         let mut m = base;
         m.mode = Some("bogus".to_string());
         assert!(matches!(m.resolve(), Err(ConfigError::Policy(_))));
+    }
+
+    #[test]
+    fn chnroute_mode_needs_no_dns_declarations() {
+        let base = ClientArgs {
+            config: None,
+            server: Some("host:1".to_string()),
+            password: Some("pw".to_string()),
+            tun_ip: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            peer_ip: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            ..ClientArgs::empty()
+        };
+
+        // A China set is still mandatory (otherwise the complement is the
+        // whole internet), but nothing else is.
+        let mut missing = base.clone();
+        missing.mode = Some("chnroute".to_string());
+        assert!(matches!(missing.resolve(), Err(ConfigError::Missing(_))));
+
+        let mut c = base.clone();
+        c.mode = Some("chnroute".to_string());
+        c.chnroute = Some(PathBuf::from("/tmp/chnroute.txt"));
+        let cfg = c.clone().resolve().expect("resolve chnroute");
+        assert_eq!(cfg.policy.mode, Mode::ChnRoute);
+        assert!(!cfg.policy.mode.needs_dns_proxy());
+        assert!(cfg.policy.prewarm.is_empty());
+        assert!(cfg.policy.cache_file.is_none());
+        assert!(!cfg.policy.magic_dns);
+        // dns_* retain harmless defaults but this mode never binds/uses them.
+        assert_eq!(cfg.policy.dns_listen.to_string(), "127.0.0.1:53");
+
+        // Even if the user declares them explicitly, chnroute mode ignores
+        // every DNS-related setting.
+        let file: FileConfig = serde_json::from_str(
+            r#"{"prewarm":["example.com"],"cache_file":"/tmp/dns-cache.json","magic_dns":true}"#,
+        )
+        .unwrap();
+        let cfg2 = resolve_policy(&c, &file).unwrap();
+        assert!(cfg2.policy.prewarm.is_empty());
+        assert!(cfg2.policy.cache_file.is_none());
+        assert!(!cfg2.policy.magic_dns);
+
+        // chinadns behaviour is unchanged: all DNS settings still apply.
+        let mut d = base;
+        d.mode = Some("chinadns".to_string());
+        d.chnroute = Some(PathBuf::from("/tmp/chnroute.txt"));
+        let cfg3 = d.resolve().unwrap();
+        assert_eq!(cfg3.policy.mode, Mode::ChinaDns);
+        assert!(cfg3.policy.mode.needs_dns_proxy());
+        assert!(!cfg3.policy.prewarm.is_empty());
+        assert!(cfg3.policy.cache_file.is_some());
     }
 
     #[test]

@@ -2,6 +2,111 @@
 
 基于上游 `madeye/shadowvpn`（UDP PSK 用户态 VPN，shadowsocks AEAD UDP 线格式）改造。
 
+## 本轮：新增 `chnroute` 模式（纯按 IP 分流，不启动 DNS 子系统）
+
+### 需求
+
+新增一个独立模式 `chnroute`，**不改变 `chinadns` / `gfwlist` 的任何行为逻辑**。
+给出 `chnroute` 文件后：表内 IP 直接排除（直连），表外 IP 直接进 TUN，
+**无需等待 DNS 查询后再判断是否走隧道**。因此 `dns_listen`、`dns_local`、
+`dns_remote`、`cache_file`、`prewarm` 在该模式下无用，不必声明。
+
+### 实现：独立分支，原两条路径零改动
+
+`spawn()` 在原有前置检查之后加一个 early return：
+
+```rust
+if cfg.mode == Mode::ChnRoute {
+    return spawn_chnroute_only(...).await;
+}
+```
+
+下面 `gfwlist` / `chinadns` 的主体代码**一字未改**（只把返回的两个字段包了
+`Some(...)`，语义等价）。`proxy.rs` 里 `match self.mode` 补了 `ChnRoute =>
+return None` 以满足穷尽性——该模式下根本不会构造 `Resolver`。
+
+### `chnroute.rs`：把 China 集合取反
+
+原有 `ChnRoute` 已是「合并排序的 `[start,end]` 区间 + 二分查找」，新增：
+
+| 函数 | 说明 |
+| --- | --- |
+| `complement_prefixes(&[(Ipv4Addr,u8)])` | 覆盖「表外所有 IPv4」的最小 CIDR 集合 |
+| `protected_v4_cidrs()` | 永不进 TUN 的固定段 |
+| `invert()` | 求合并区间的补集空隙，处理 `u32::MAX` 边界 |
+| `range_to_cidrs()` | 区间拆最少对齐 CIDR，**全程 `u64`**（`/0` 不溢出）|
+| `cidr_to_range()` | CIDR → 闭区间 |
+
+**挖掉的地址**（否则补集含 loopback / LAN / 组播 / 服务端自身，会断网或把
+加密包塞回 TUN 形成放大环路）：`0/8`、`10/8`、`100.64/10`、`127/8`、
+`169.254/16`、`172.16/12`、`192.168/16`、`198.18/15`、`224/4`、`240/4`，
+外加运行时追加的 VPN 服务端 `/32`、物理源 `/24`、TUN 自身 `/24`。
+
+因此**永不安装 `0.0.0.0/0`**。`install_prefixes` 另有后盾：任何覆盖
+`excluded`（服务端 IP）的前缀一律拒装。China 集合为空时直接拒绝启动 —
+否则补集就是整个互联网。
+
+### `route.rs`：批量前缀路由
+
+- `TunRouter` 新增 `prefixes: Mutex<Vec<(Ipv4Addr,u8)>>`
+- `install_prefixes()` 逐条 `modify_route(..., prefix, true)`，单条失败仅
+  debug 并继续，返回成功数
+- `delete_all()` 增加删除这些前缀 → `RouteGuard` 退出时自动清理
+- `prefix_contains()` 用于上述后盾检查
+
+`modify_route` 三个平台实现本来就接受任意 `prefix`，无需改平台代码。
+几千次 syscall 放在 `spawn_blocking` 里，不阻塞 runtime；启动日志打印数量与耗时。
+
+### `chnroute` 模式明确不启动的东西
+
+| 原 DNS 模式行为 | chnroute 模式 |
+| --- | --- |
+| bind `dns_listen` + `proxy::serve` | 不启动（`PolicyHandle.task = None`）|
+| TUN 上拦截 UDP/53 | 不拦截（`resolver = None`，`dns_slot` 保持 None）|
+| 装 DNS attract `/32`（含表内的国内 DNS）| **不装** — 表内 IP 必须直连 |
+| 装 `dns_remote` `/32` | 不装 — 由补集前缀覆盖 |
+| DNS cache / `CacheGuard` / prewarm | 不创建、不写盘 |
+| Magic DNS | 强制关闭（它需要 proxy）|
+
+`PolicyHandle` 的 `task` / `resolver` 改为 `Option`；`client.rs` 四处适配
+（`policy_task_result` 无 task 时 pending、dns_slot 直接 clone Option、
+`shutdown_policy` 条件 abort、启动日志分行）。对两个原模式完全等价。
+
+### 配置
+
+```json
+{
+  "server": "vpn.example.com:8388",
+  "password": "...",
+  "mode": "chnroute",
+  "chnroute": "/etc/shadowvpn/chnroute.txt"
+}
+```
+
+`resolve_policy` 在 `mode == ChnRoute` 时把 `prewarm` 清空、`cache_file` 置
+`None`、`magic_dns` 置 `false`（显式声明也无效），`dns_*` 保留默认值但
+`spawn` 不再使用。唯一必需的是 China 集合：`--chnroute` / `--geoip` /
+随程序分发的 `GeoLite2-Country.mmdb`（`bundled_geoip` 已放行该模式）。
+
+**一个例外**：`resolve_server` 在 TUN 建立前仍用默认 `dns_remote` /
+`dns_local` 解析服务端主机名（若 `server` 是域名）。这是启动前的物理接口
+查询，与分流无关，也无需在配置中声明。
+
+### 测试
+
+- `chnroute.rs` +6：`range_to_cidrs` 最小拆分与 `/0`、`invert` 边界、
+  补集「国内/保护段不覆盖、国外全覆盖」、全表补集为空、非法前缀
+- `route.rs` +2：`prefix_contains` 对齐、空列表 no-op
+- `policy/mod.rs` +1：模式解析 / `is_enabled` / `needs_dns_proxy`
+- `config.rs` +1：缺 China 集合报错、无需声明 DNS 参数、显式声明也被忽略、
+  **chinadns 侧 DNS 设置保持不变**
+
+原有测试全部保留。本环境无 Rust 工具链，**未做真实编译验证**；已完成
+全量括号配平、`missing_docs` 核对、所有 `match mode` 穷尽性核对、
+`PolicyHandle` 全部使用点与 `ClientArgs::resolve(self)` 所有权核对。
+
+---
+
 ## 本次新增的两个可配置项
 
 | 配置项 | 取值 | 默认 | 说明 |

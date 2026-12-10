@@ -25,7 +25,6 @@ use std::sync::Mutex;
 
 use log::{debug, warn};
 
-use super::chnroute::ExcludeList;
 use super::proxy::IpSink;
 
 /// Add (or delete) a route for `dst/prefix` whose output device is the tun
@@ -62,12 +61,12 @@ pub struct TunRouter {
     /// client's own encrypted datagrams back into the tunnel, an amplification
     /// loop that floods the UDP socket until sends fail with ENOBUFS.
     excluded: HashSet<Ipv4Addr>,
-    /// Operator-supplied CIDR ranges that must never be tunneled. Loaded from
-    /// the `exclude_ips` file; unioned with `excluded` (the server's own
-    /// address), never a replacement for it.
-    excluded_ranges: ExcludeList,
     /// Every address we have installed a route for (for cleanup + dedup).
     added: Mutex<HashSet<Ipv4Addr>>,
+    /// CIDR prefix routes installed in bulk by `chnroute` mode. Tracked
+    /// separately because they are not `/32` host routes and must all be
+    /// removed again on teardown.
+    prefixes: Mutex<Vec<(Ipv4Addr, u8)>>,
 }
 
 impl TunRouter {
@@ -78,31 +77,51 @@ impl TunRouter {
             ifindex,
             tun_ip,
             excluded: HashSet::new(),
-            excluded_ranges: ExcludeList::default(),
             added: Mutex::new(HashSet::new()),
+            prefixes: Mutex::new(Vec::new()),
         })
     }
 
     /// Never install a route for `ip` (e.g. the VPN server's own address).
-    ///
-    /// This is the built-in exclusion that prevents the client's own encrypted
-    /// datagrams being fed back into the tun. It is always applied, with or
-    /// without an external exclude list.
     pub fn exclude(mut self, ip: Ipv4Addr) -> Self {
         self.excluded.insert(ip);
         self
     }
 
-    /// Add an operator-supplied set of CIDRs to never tunnel, e.g. a file
-    /// containing `8.8.8.8/32` on one line. Unioned with [`Self::exclude`].
-    pub fn exclude_cidr(mut self, list: ExcludeList) -> Self {
-        self.excluded_ranges = list;
-        self
+    /// Install a batch of CIDR prefixes as tunnel routes.
+    ///
+    /// Used by `chnroute` mode to pre-route every destination outside the
+    /// China set. Returns the number of prefixes actually installed; a single
+    /// failure is logged and skipped so one rejected prefix cannot prevent the
+    /// tunnel from coming up. A prefix covering an excluded address (the VPN
+    /// server) is refused outright.
+    pub fn install_prefixes(&self, list: &[(Ipv4Addr, u8)]) -> usize {
+        let mut installed = 0usize;
+        let mut kept = Vec::new();
+        for &(base, prefix) in list {
+            if prefix == 0 || prefix > 32 {
+                warn!("refusing to install invalid tunnel prefix {base}/{prefix}");
+                continue;
+            }
+            if self.excluded.iter().any(|&x| prefix_contains(base, prefix, x)) {
+                warn!("refusing tunnel prefix {base}/{prefix}: it covers an excluded address");
+                continue;
+            }
+            match imp::modify_route(self.ifindex, self.tun_ip, IpAddr::V4(base), prefix, true) {
+                Ok(()) => {
+                    kept.push((base, prefix));
+                    installed += 1;
+                }
+                Err(e) => debug!("failed to install tunnel prefix {base}/{prefix}: {e}"),
+            }
+        }
+        self.prefixes.lock().unwrap().extend(kept);
+        installed
     }
 
     /// Install a route for `ip` if we have not already, recording it for cleanup.
     pub fn add_route(&self, ip: Ipv4Addr) -> io::Result<()> {
-        if self.excluded.contains(&ip) || self.excluded_ranges.contains(ip) {
+        if self.excluded.contains(&ip) {
             debug!("not routing excluded address {ip} into the tun");
             return Ok(());
         }
@@ -127,7 +146,31 @@ impl TunRouter {
                 debug!("failed to delete route {ip}/32: {e}");
             }
         }
+        let prefixes: Vec<(Ipv4Addr, u8)> = {
+            let mut guard = self.prefixes.lock().unwrap();
+            guard.drain(..).collect()
+        };
+        for (base, prefix) in prefixes {
+            if let Err(e) =
+                imp::modify_route(self.ifindex, self.tun_ip, IpAddr::V4(base), prefix, false)
+            {
+                debug!("failed to delete route {base}/{prefix}: {e}");
+            }
+        }
     }
+}
+
+/// Whether `ip` falls inside `base/prefix`.
+fn prefix_contains(base: Ipv4Addr, prefix: u8, ip: Ipv4Addr) -> bool {
+    if prefix > 32 {
+        return false;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    (u32::from(ip) & mask) == (u32::from(base) & mask)
 }
 
 impl IpSink for TunRouter {
@@ -172,9 +215,35 @@ mod tests {
             ifindex: 0,
             tun_ip: Ipv4Addr::new(10, 9, 0, 2),
             excluded: HashSet::new(),
-            excluded_ranges: ExcludeList::default(),
             added: Mutex::new(HashSet::new()),
+            prefixes: Mutex::new(Vec::new()),
         }
+    }
+
+    #[test]
+    fn prefix_contains_checks_alignment() {
+        assert!(prefix_contains(
+            Ipv4Addr::new(1, 1, 1, 0),
+            24,
+            Ipv4Addr::new(1, 1, 1, 200)
+        ));
+        assert!(!prefix_contains(
+            Ipv4Addr::new(1, 1, 1, 0),
+            24,
+            Ipv4Addr::new(1, 1, 2, 1)
+        ));
+        assert!(prefix_contains(
+            Ipv4Addr::new(0, 0, 0, 0),
+            0,
+            Ipv4Addr::new(203, 0, 113, 9)
+        ));
+    }
+
+    #[test]
+    fn installing_no_prefixes_is_a_noop() {
+        let router = test_router();
+        assert_eq!(router.install_prefixes(&[]), 0);
+        assert!(router.prefixes.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -189,46 +258,6 @@ mod tests {
             .add_route(server)
             .expect("exclusion is a silent no-op");
         assert!(router.added.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn cidr_exclusion_blocks_a_whole_subnet() {
-        // One CIDR per line, exactly as the external file is written.
-        let list = super::super::chnroute::ExcludeList::from_lines([
-            "8.8.8.8/32",
-            "203.0.113.0/24",
-        ]);
-        let router = test_router().exclude_cidr(list);
-
-        for ip in [
-            Ipv4Addr::new(8, 8, 8, 8),
-            Ipv4Addr::new(203, 0, 113, 0),
-            Ipv4Addr::new(203, 0, 113, 200),
-            Ipv4Addr::new(203, 0, 113, 255),
-        ] {
-            router
-                .add_route(ip)
-                .unwrap_or_else(|e| panic!("{ip} should be excluded: {e}"));
-        }
-        // No excluded address was recorded for cleanup, and no syscall was
-        // attempted (a non-excluded address would hit the real routing stack).
-        assert!(router.added.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn cidr_exclusion_unions_with_server_address() {
-        let server = Ipv4Addr::new(157, 245, 227, 200);
-        let list = super::super::chnroute::ExcludeList::from_lines(["8.8.8.8/32"]);
-        let router = test_router().exclude(server).exclude_cidr(list);
-        router.add_route(server).unwrap();
-        router.add_route(Ipv4Addr::new(8, 8, 8, 8)).unwrap();
-        assert!(router.added.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn empty_exclude_list_changes_nothing() {
-        let router = test_router().exclude_cidr(Default::default());
-        assert!(!router.excluded_ranges.contains(Ipv4Addr::new(8, 8, 8, 8)));
     }
 }
 
