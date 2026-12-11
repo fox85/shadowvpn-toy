@@ -70,30 +70,52 @@ With 4 subflows and 4 MiB buffers, aggregate throughput scales roughly with
 `N` until the link or the CPU saturates. Keepalives go out on every subflow so
 none of them expires from idleness.
 
-### Inner TCP vs inner UDP
+### Inner TCP vs inner UDP — and why QUIC/video is now pinned
 
 A single TCP connection stalls as a unit: lose one segment and everything
 behind it waits for the retransmit. Multiple subflows exist to make that stall
-cheap, and the two inner protocols need opposite treatment:
+cheap, but **scattering one flow across subflows is not free**: each connection
+has its own congestion window, RTT and retransmit queue, and the inbound side
+dispatches frames to workers by subflow index. A flow split across `N`
+subflows therefore arrives from `N` workers concurrently — systematically out
+of order, not occasionally.
 
-| Inner protocol | Placement | Why |
+| Inner protocol | Placement (default) | Why |
 | --- | --- | --- |
-| **TCP** | pinned to one subflow | It is already ordered and recovers from loss itself; reordering it would cause duplicate ACKs and spurious fast retransmits. An outer stall just reads as a slow link. |
-| **UDP** (QUIC, WireGuard, games, VoIP) | spread across every healthy subflow, rotating every [`UDP_ROTATE_EVERY`] packets | UDP has no retransmit timer, so a pinned UDP flow sees a *complete blackout* for the duration of the stall. Protocols that estimate RTT read that as a catastrophic path change — QUIC's probe timeout fires and its window collapses, which takes many round trips to rebuild. Spread over `N`, only `1/N` of the packets are caught and the rest keep arriving. |
+| **TCP** | pinned to one subflow (`tcp_rotate_every: 0`) | It is already ordered and recovers from loss itself; reordering it causes duplicate ACKs and spurious fast retransmits. |
+| **UDP / QUIC / video** | pinned to one subflow (`udp_rotate_every: 0`) | QUIC's loss detector treats a 3-packet reorder as loss, collapses cwnd and takes many RTTs to recover — visible as a video stream that stutters and keeps ratcheting its bitrate down. Pinning gives one shard → one inbound worker → strict order and a stable RTT. |
 
-UDP tolerates reordering (it never promised any, and QUIC numbers its packets
-precisely so it can handle out-of-order arrival), so spreading costs it
-nothing — and it is what makes `--subflows` help a *single* UDP flow rather
-than only many flows at once. Unordered traffic additionally avoids any subflow
-whose send queue is backing up, so a stalled connection is routed around.
+Different flows still spread across subflows by their inner 5-tuple hash, so
+`--subflows` keeps its aggregate benefit; only a *single* flow stays put.
+Stall protection is reactive: when the pinned subflow's queue exceeds
+`UNORDERED_SPILL_BACKLOG` (16 frames) or its connection is down, the flow
+moves to the least-loaded live subflow. A real stall is already a loss event,
+so the extra reordering then costs nothing — a healthy flow never pays it.
 
-**Rotation granularity matters.** Spreading per-*packet* would interleave one
-flow's packets across `N` connections with different queue depths, so they
-arrive continuously reordered — QUIC's reordering threshold is 3 packets, so
-continuous reordering reads as continuous loss and collapses its window.
-Instead the flow rotates every `UDP_ROTATE_EVERY` (16) packets: in-order runs
-keep loss detection quiet, while ~1.8 ms per run means dozens of rotations per
-RTT, so all subflows stay in flight and their windows still add up.
+**Why the old behaviour was removed.** Earlier builds rotated an unordered
+flow every 16 packets, then every 4, on the theory that fewer packets would be
+caught behind any one stall. At 4 packets per run the reordering landed right
+on QUIC's 3-packet loss threshold: shrinking the run made video *worse*. The
+setting is still available for paths where frequent stalls outweigh the
+reordering cost — set `udp_rotate_every: 4` (both ends) — but leave it at `0`
+for video. The startup banner prints the effective value on both ends, and
+warns when a non-zero value is configured.
+
+```
+ordered flows  : PINNED to one subflow (no reordering)
+QUIC / video   : PINNED to one subflow (no reordering)
+```
+
+`tcp_rotate_every` controls the same knob for inner TCP and is independent.
+Both default to `0`.
+
+**What this does not fix.** The outer carrier is still TCP: a lost segment is
+retransmitted and everything behind it waits — head-of-line blocking is a
+property of the carrier, not of the scheduler. Pinning removes the reordering
+we were *creating ourselves*; it cannot remove TCP's own HOL. A short, periodic
+freeze every ~10 s on an otherwise clean link is usually BBR's `PROBE_RTT`
+phase (it briefly drops cwnd to 4 packets). If the path has real packet loss
+and the stream must be loss-tolerant, the UDP carrier is the structural fix.
 
 **MTU differs by carrier.** UDP keeps the 1400 default (outer datagrams must
 fit the path MTU with room for headers and the crypto envelope). TCP has no
@@ -158,8 +180,9 @@ ceiling is that subflow's `window / RTT`. With a 4 MiB window:
 | 150 ms | ~220 Mbit/s |
 
 So 500 Mbit/s on a long path needs the window fix above plus multiple
-subflows; on a short path one subflow is plenty. Inner UDP spreads across all
-subflows and is not subject to this per-flow ceiling.
+subflows; on a short path one subflow is plenty. A single inner UDP flow is
+also pinned now (see above), so it has the same `window / RTT` ceiling — but
+many concurrent UDP flows spread by hash and still aggregate across subflows.
 
 ## Building with hardware AES
 
@@ -428,6 +451,7 @@ supplied.
 | `accept_routes` | `--accept-routes` | client: install subnet routes pushed by the server            | no       | `false`              |
 | `approve_routes` | `--approve-routes` | server: allowlist of CIDRs approving advertised routes       | no       | none                 |
 | `auto_approve_routes` | `--auto-approve-routes` | server: approve every advertised route              | no       | `false`              |
+| `udp_rotate_every` | `--udp-rotate-every` | TCP carrier: packets per rotation run for inner UDP / QUIC / video flows; `0` pins each flow | no | `0` (pinned) |
 
 On the **server** the `server` field is the UDP bind/listen address; on the
 **client** it is the remote server address to connect to. Both binaries accept

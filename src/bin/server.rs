@@ -382,6 +382,7 @@ async fn run(cfg: ServerConfig) -> Result<()> {
                 padding: cfg.padding,
                 window: cfg.tcp_window,
                 rotate_ordered: cfg.tcp_rotate_every,
+                rotate_unordered: cfg.udp_rotate_every,
                 // Server-side: no reconnecting to do, so these are unused.
                 reconnect_interval: 0,
                 reconnect_max: 0,
@@ -1392,6 +1393,15 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
             info!(
                 "  ordered flows : rotate every {} packets (adds reordering)",
                 cfg.tcp_rotate_every
+            );
+        }
+        if cfg.udp_rotate_every == 0 {
+            info!("  QUIC / video  : PINNED to one subflow (no reordering)");
+        } else {
+            warn!(
+                "  QUIC / video  : rotate every {} packets — reorders a single UDP \
+                 flow and can make video stutter",
+                cfg.udp_rotate_every
             );
         }
         if cfg.nat {

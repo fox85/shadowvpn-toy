@@ -2,6 +2,84 @@
 
 基于上游 `madeye/shadowvpn`（UDP PSK 用户态 VPN，shadowsocks AEAD UDP 线格式）改造。
 
+## 本轮：修复 QUIC / 视频流（UDP-in-TCP）卡顿
+
+### 症状与归因
+
+用户反馈 QUIC 视频流在 TCP 载波下明显卡顿、LAG。此前的「QUIC 延迟优化」
+把 `UDP_ROTATE_EVERY` 从 16 调到 **4**，出发点是「更频繁轮转 = 更少的包
+被卡在任意一条子流的 stall 后面」。实际效果相反，根因是**我们自己制造的
+系统性乱序**：
+
+1. 服务端 `hub.queue` / 客户端 `send_hint` 按 `spin`（每 4 包 +1）把**一条**
+   QUIC 流的包散布到所有子流；
+2. 每条子流有独立的拥塞窗口、RTT 与重传队列，包到达时间天然错开；
+3. 客户端入站 `recv_sharded` 的 `shard` 就是子流索引，`batch.push((shard % workers, ...))`
+   —— **按子流分派 worker**，于是同一条流的包由多个 worker 并发写同一个
+   TUN fd，顺序完全不确定；
+4. QUIC 的 loss detector 把 3 包乱序判为丢包 → cwnd 坍缩 → 多个 RTT 才恢复，
+   视频码率反复下调、缓冲、卡顿。**4 包的 run 恰好落在阈值上**，所以调小
+   轮转周期反而加重了症状。
+
+代码注释里其实早已写明「QUIC reordering threshold 是 3，持续乱序 = 持续
+丢包」，但常量被朝相反方向调整了。
+
+### 修复
+
+| 改动 | 位置 | 说明 |
+| --- | --- | --- |
+| `UDP_ROTATE_EVERY` 4 → **0** | `transport.rs` | 无序流默认**钉住一条子流**：单 shard → 单 worker → 严格有序、RTT 稳定 |
+| 新增 `DEFAULT_UNORDERED_ROTATE = 0` | `transport.rs` | 作为配置默认值；`UDP_ROTATE_EVERY` 保留为别名 |
+| `TcpOptions.rotate_unordered` / `TcpClient.rotate_unordered` | `transport.rs` | 两处 `rotate_every()` 改读配置值，不再用硬编码常量 |
+| `UNORDERED_SPILL_BACKLOG` 8 → **16** | `transport.rs` | 钉住后 spill 是唯一会移动流的机制；阈值太低会让一次短暂突发把健康视频流弹到别的子流，反而制造乱序。16 仍能在真 stall 前逃生 |
+| `udp_rotate_every` / `--udp-rotate-every` | `config.rs` | 两端可配，默认 0；非 0 时恢复旧的按 run 打散（启动横幅会 warn） |
+| `TCP_QUICKACK` | `net.rs` | Linux 建连时请求立即 ACK，缩短初始窗口增长与丢包恢复阶段的 delayed-ACK 等待（一次性 hint，失败仅 debug） |
+
+不同 QUIC 连接仍按内层 5 元组哈希分散到不同子流，`--subflows` 的聚合能力
+不变；只有**单条**流不再打散。真 stall 由 spill 逃生（子流积压 > 16 帧或
+连接断开时改投最空闲子流），此时本来就已是丢包事件，额外乱序无代价。
+
+顺带修了测试里一处 `rotation_epoch(0, true)` 的类型笔误（只在
+`cargo test` 下才编译，之前的 `cross build` 没暴露）。
+
+### 配置
+
+```json
+{ "transport": "tcp", "udp_rotate_every": 0 }
+```
+```bash
+--udp-rotate-every 0
+```
+
+两端各自生效、无需一致（与 `padding` 不同，它不改变帧布局），但建议一致。
+启动横幅新增 `QUIC / video : PINNED to one subflow (no reordering)`；配成
+非 0 时会打印 warn。
+
+### 边界：这一轮**不能**修掉什么
+
+外层仍是 TCP，丢段必重传、其后数据必须等待 —— **队头阻塞是载波的属性，
+不是调度器的**。本轮消除的是我们自己造成的乱序，不是 TCP 自身的 HOL。
+另外两种残留卡顿与本轮无关：
+
+- 约每 10 秒一次短促卡顿：BBRv1 的 `PROBE_RTT`（cwnd 短暂降到 4 包）
+- 路径有真实丢包时视频仍会 stall：结构上只有换 UDP 载波才能解决
+
+### 测试（净增 4 个，另改写 2 个原有测试）
+
+- 改写 `rotation_epoch_defaults_are_pinned`：两种协议默认都钉住，显式轮转仍可用
+- 新增 `unordered_flow_is_pinned_while_healthy`（核心回归）：健康状态下
+  counter 从 0 到 `u32::MAX/2` 都不换子流；同时验证不同流仍按 hash 铺满所有子流
+- 新增 `explicit_unordered_rotation_still_scatters`：非 0 配置仍能打散
+- 改写 `unordered_flow_spills_when_slow`：真 stall 仍会逃生（阈值 16）
+- 新增 `config.rs::udp_rotate_is_configurable_and_defaults_to_pinned`：
+  默认值、JSON 与 CLI 覆盖；`tcp_rotate_default_is_pinned` 补一条断言
+
+本环境无 Rust 工具链，**未做真实编译验证**；已完成全量括号配平、
+所有 `TcpOptions` / `ClientArgs` / `ServerArgs` / `ClientConfig` /
+`ServerConfig` 字面量构造点核对、`missing_docs` 核对与续行字符串检查。
+
+---
+
 ## 本轮：`chnroute` 模式新增 `precluded_ips`（优先级高于 chnroute 文件）
 
 ### 需求

@@ -42,7 +42,9 @@ use crate::policy::{Mode, PolicyConfig};
 use crate::pool::host_range;
 use crate::protocol::{DEFAULT_TUN_MTU, DEFAULT_TUN_MTU_TCP};
 use crate::net::{DEFAULT_TCP_WINDOW_MB, MAX_TCP_WINDOW_MB};
-use crate::transport::{DEFAULT_ORDERED_ROTATE, DEFAULT_PADDING_MAX, MAX_PADDING};
+use crate::transport::{
+    DEFAULT_ORDERED_ROTATE, DEFAULT_PADDING_MAX, DEFAULT_UNORDERED_ROTATE, MAX_PADDING,
+};
 use crate::state::default_client_state_path;
 
 /// Default cipher used when none is specified.
@@ -271,6 +273,14 @@ pub struct FileConfig {
     /// `window / RTT` is the binding constraint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tcp_rotate_every: Option<u32>,
+
+    /// Packets per rotation run for unordered (inner UDP / QUIC / video)
+    /// flows. `0` pins each flow to one subflow (default and strongly
+    /// recommended: scattering a QUIC flow across subflows creates systematic
+    /// reordering, which QUIC reads as loss). Raise it only on paths where
+    /// frequent subflow stalls outweigh the reordering cost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_rotate_every: Option<u32>,
 
     /// Seconds between TCP reconnect attempts (client only). `0` uses the
     /// default.
@@ -510,6 +520,8 @@ pub struct ServerConfig {
     pub tcp_window: usize,
     /// Packets per rotation run for ordered flows; `0` pins.
     pub tcp_rotate_every: u32,
+    /// Packets per rotation run for unordered (QUIC / video) flows; `0` pins.
+    pub udp_rotate_every: u32,
     /// Packet-processing workers per direction (AEAD + routing).
     pub workers: usize,
     /// Negotiated AEAD cipher (`Cipher::None` disables encryption).
@@ -560,6 +572,8 @@ pub struct ClientConfig {
     pub tcp_window: usize,
     /// Packets per rotation run for ordered flows; `0` pins.
     pub tcp_rotate_every: u32,
+    /// Packets per rotation run for unordered (QUIC / video) flows; `0` pins.
+    pub udp_rotate_every: u32,
     /// Seconds between TCP reconnect attempts; `0` uses the default.
     pub reconnect_interval: u64,
     /// Consecutive failed reconnects before giving up; `0` retries forever.
@@ -645,6 +659,12 @@ pub struct ServerArgs {
     /// i.e. pinned). Raise only if `window / RTT` is the limiter.
     #[arg(long = "tcp-rotate-every", value_name = "N")]
     pub tcp_rotate_every: Option<u32>,
+
+    /// Packets per rotation run for unordered (QUIC / video / UDP) flows
+    /// (default 0, pinned). Non-zero scatters one flow across subflows and
+    /// causes reordering — leave at 0 for video.
+    #[arg(long = "udp-rotate-every", value_name = "N")]
+    pub udp_rotate_every: Option<u32>,
 
     /// Explicit TUN interface name.
     #[arg(long = "tun-name")]
@@ -765,6 +785,12 @@ pub struct ClientArgs {
     /// i.e. pinned). Raise only if `window / RTT` is the limiter.
     #[arg(long = "tcp-rotate-every", value_name = "N")]
     pub tcp_rotate_every: Option<u32>,
+
+    /// Packets per rotation run for unordered (QUIC / video / UDP) flows
+    /// (default 0, pinned). Non-zero scatters one flow across subflows and
+    /// causes reordering — leave at 0 for video.
+    #[arg(long = "udp-rotate-every", value_name = "N")]
+    pub udp_rotate_every: Option<u32>,
 
 
     /// Seconds to wait between TCP reconnect attempts (default 5).
@@ -1477,6 +1503,10 @@ impl ServerArgs {
             .tcp_rotate_every
             .or(file.tcp_rotate_every)
             .unwrap_or(DEFAULT_ORDERED_ROTATE);
+        let udp_rotate_every = self
+            .udp_rotate_every
+            .or(file.udp_rotate_every)
+            .unwrap_or(DEFAULT_UNORDERED_ROTATE);
         let workers = crate::worker_count(self.workers.or(file.workers));
 
         let (cipher, master_key) =
@@ -1558,6 +1588,7 @@ impl ServerArgs {
             padding,
             tcp_window,
             tcp_rotate_every,
+            udp_rotate_every,
             workers,
             cipher,
             master_key,
@@ -1598,6 +1629,10 @@ impl ClientArgs {
             .tcp_rotate_every
             .or(file.tcp_rotate_every)
             .unwrap_or(DEFAULT_ORDERED_ROTATE);
+        let udp_rotate_every = self
+            .udp_rotate_every
+            .or(file.udp_rotate_every)
+            .unwrap_or(DEFAULT_UNORDERED_ROTATE);
         let workers = crate::worker_count(self.workers.or(file.workers));
         // `0` means "unset" for the interval (use the default), but means
         // "retry forever" for the attempt cap — so both stay as written and
@@ -1656,6 +1691,7 @@ impl ClientArgs {
             padding,
             tcp_window,
             tcp_rotate_every,
+            udp_rotate_every,
             workers,
             reconnect_interval: reconnect_interval.unwrap_or(0),
             reconnect_max: reconnect_max.unwrap_or(0),
@@ -1774,6 +1810,7 @@ mod tests {
                 workers: None,
                 tcp_window_mb: None,
                 tcp_rotate_every: None,
+                udp_rotate_every: None,
                 reconnect_interval: None,
                 reconnect_max: None,
                 tun_name: None,
@@ -1820,6 +1857,7 @@ mod tests {
                 workers: None,
                 tcp_window_mb: None,
                 tcp_rotate_every: None,
+                udp_rotate_every: None,
                 reconnect_interval: None,
                 reconnect_max: None,
                 tun_name: None,
@@ -1865,6 +1903,7 @@ mod tests {
             workers: None,
             tcp_window_mb: None,
             tcp_rotate_every: None,
+            udp_rotate_every: None,
             reconnect_interval: None,
             reconnect_max: None,
             tun_name: Some("utun9".to_string()),
@@ -2032,6 +2071,40 @@ mod tests {
             ..ClientArgs::empty()
         };
         assert_eq!(args.resolve().unwrap().tcp_rotate_every, 0);
+        // QUIC/video must be pinned by default too: scattering a single UDP
+        // flow across subflows is what made video stutter.
+        assert_eq!(args.resolve().unwrap().udp_rotate_every, 0);
+    }
+
+    #[test]
+    fn udp_rotate_is_configurable_and_defaults_to_pinned() {
+        let base = || ClientArgs {
+            config: None,
+            server: Some("host:1".to_string()),
+            password: Some("pw".to_string()),
+            transport: Some("tcp".to_string()),
+            tun_ip: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            peer_ip: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            ..ClientArgs::empty()
+        };
+        assert_eq!(base().resolve().unwrap().udp_rotate_every, 0);
+
+        // `resolve()` reads the file itself via --config, so exercise the
+        // merge path through a JSON file on disk.
+        let dir = std::env::temp_dir().join("shadowvpn_udp_rotate_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.json");
+        std::fs::write(&path, r#"{"udp_rotate_every":4}"#).unwrap();
+        let mut args = base();
+        args.config = Some(path.clone());
+        assert_eq!(args.resolve().unwrap().udp_rotate_every, 4);
+
+        // CLI overrides JSON.
+        let mut cli = base();
+        cli.config = Some(path.clone());
+        cli.udp_rotate_every = Some(0);
+        assert_eq!(cli.resolve().unwrap().udp_rotate_every, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The bound below which padding stops being worth anything. A capture
@@ -2507,6 +2580,7 @@ mod tests {
             workers: None,
             tcp_window_mb: None,
             tcp_rotate_every: None,
+            udp_rotate_every: None,
             reconnect_interval: None,
             reconnect_max: None,
             tun_name: None,
@@ -2599,6 +2673,7 @@ mod tests {
             workers: None,
             tcp_window_mb: None,
             tcp_rotate_every: None,
+            udp_rotate_every: None,
             reconnect_interval: None,
             reconnect_max: None,
             tun_name: None,

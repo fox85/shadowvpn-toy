@@ -324,21 +324,26 @@ async fn dial_retrying(
 ///   now rotates too — in *runs*, so that reordering (which would produce
 ///   duplicate ACKs and spurious fast retransmits) only happens at run
 ///   boundaries. See [`TCP_ROTATE_EVERY`].
-/// * Inner **UDP** does not cope. A UDP flow has no retransmit timer of its
-///   own, so a pinned UDP flow sees a *total blackout* for the duration of the
-///   stall. Protocols that estimate RTT (QUIC, WireGuard, VoIP, games) read
-///   that as a catastrophic path change: QUIC's probe timeout fires and its
-///   congestion window collapses to a minimum, and rebuilding it takes many
-///   round trips — which is exactly the "12 Mbit/s forever" symptom.
+/// * Inner **UDP** (QUIC, video, VoIP, games) is *also* pinned by default,
+///   but for a different reason: **reordering**, not blackout avoidance. An
+///   earlier version scattered one UDP flow across all subflows every 4
+///   packets. Each subflow has its own congestion window, RTT and retransmit
+///   queue, so the receiver (which dispatches inbound frames to workers by
+///   subflow index) delivered them from several workers concurrently — the
+///   packets arrived systematically out of order. QUIC's loss detector treats
+///   a 3-packet reordering as loss, collapses its congestion window and
+///   re-probes for many RTTs; a video stream then oscillates between bitrates
+///   and stutters. Pinning removes the reordering we were creating ourselves.
 ///
-/// So unordered traffic is spread over **every subflow that is not backed up**,
-/// picked by `hash` so the load stays balanced. Then only `1/N` of the packets
-/// are caught by any one stall while the rest keep arriving: the inner protocol
-/// sees a modest delay increase instead of a blackout, and keeps sending.
+///   The stall that scattering was meant to avoid is still handled, just
+///   *reactively*: when the pinned subflow's queue exceeds
+///   [`UNORDERED_SPILL_BACKLOG`] (or the connection is down), the flow moves
+///   to the least-loaded live subflow. A real stall is already a loss event,
+///   so the extra reordering then costs nothing; a healthy flow never pays it.
 ///
-/// Note this does *not* require both ends to agree on the choice — UDP has no
-/// ordering requirement, so unlike the pinned case the client's index and the
-/// server's need not correspond.
+/// Different flows still spread across subflows by their inner 5-tuple hash,
+/// so `--subflows` keeps its aggregate benefit. Neither end needs to agree on
+/// the choice: UDP has no ordering requirement across connections.
 fn pick_subflow(backlogs: &[usize], hash: u32, spin: u32, ordered: bool) -> usize {
     let n = backlogs.len();
     if n == 0 {
@@ -366,17 +371,22 @@ fn pick_subflow(backlogs: &[usize], hash: u32, spin: u32, ordered: bool) -> usiz
             .min_by_key(|i| backlogs[*i])
             .unwrap_or(target);
     }
-    // Rotate in runs like the ordered case, then spread by `hash ^ spin` among
-    // the eligible subflows. `spin` changes every run, which is what scatters a
-    // *single* flow: without it a flow's constant hash would pin it to one
-    // index even when every subflow is idle, and pinning is what we are trying
-    // to avoid. Mixing rather than replacing the hash keeps different flows from
-    // colliding on the same subflow, so the spread stays even across many flows.
+    // With `rotate_unordered == 0` (the default) `spin` is a constant 0, so
+    // `hash % n` pins one UDP/QUIC flow to one subflow: no reordering, one
+    // shard, one inbound worker, stable RTT. Other flows land elsewhere by
+    // their hash, so all subflows still carry traffic.
     //
-    // Unlike the ordered case, "eligible" now means *below a backlog
-    // threshold* rather than "exactly the minimum": a subflow that is merely
-    // slow (congested but draining) would otherwise stay tied-for-least and
-    // keep receiving packets that all arrive late.
+    // A non-zero `rotate_unordered` restores the old run-based scattering for
+    // paths where a stall on one subflow is common and the receiver can
+    // tolerate the resulting reordering (it is off by default for a reason —
+    // see the module docs above).
+    //
+    // "Eligible" means *below a backlog threshold* rather than "exactly the
+    // minimum": a subflow that is congested yet still draining slowly would
+    // otherwise stay tied-for-least and keep receiving packets that all arrive
+    // late. The threshold is deliberately higher than the old value now that
+    // flows are pinned — a brief burst must not bounce a healthy video flow
+    // onto another subflow and manufacture a reorder.
     let target = ((hash ^ spin) % n as u32) as usize;
     if backlogs[target] != DEAD && backlogs[target] <= UNORDERED_SPILL_BACKLOG {
         return target;
@@ -387,43 +397,37 @@ fn pick_subflow(backlogs: &[usize], hash: u32, spin: u32, ordered: bool) -> usiz
         .unwrap_or(target)
 }
 
-/// How many consecutive packets an unordered flow keeps on one subflow before
-/// rotating to the next.
+/// Default rotation period for **unordered** (inner UDP / QUIC / video) flows.
 ///
-/// This is the knob that trades **reordering** against **spreading**, and it
-/// matters more than it looks:
+/// `0` pins each flow to one subflow. This used to be `16`, then `4` — the
+/// idea being that scattering a flow across subflows limits the damage when
+/// one of them stalls for an RTT. In practice the opposite happened on video:
 ///
-/// * `1` — rotate every packet. Maximum spreading, but a single flow's packets
-///   arrive interleaved from `N` connections whose queue depths differ, so they
-///   are *constantly* reordered. QUIC's reordering threshold is 3 packets, so
-///   continuous reordering is read as continuous loss: spurious loss detection
-///   collapses its congestion window and the flow never ramps up. That is the
-///   mechanism behind "UDP-in-TCP is slower than TCP-in-TCP despite more
-///   subflows".
-/// * `large` — the flow barely rotates, so it degenerates into being pinned and
-///   gets one congestion window.
+/// * subflows have independent congestion windows and RTTs, so scattered
+///   packets arrive out of order by design;
+/// * the inbound side dispatches frames to workers **by subflow index**, so
+///   several workers write the same TUN concurrently and the reordering is
+///   systematic, not occasional;
+/// * QUIC's loss detector reads a 3-packet reorder as loss, collapses cwnd,
+///   and takes many RTTs to recover — the visible symptom is a video stream
+///   that keeps stuttering and ratcheting its bitrate down.
 ///
-/// A moderate value keeps **in-order runs** (so reordering counters and QUIC's
-/// loss detector stay quiet) while still cycling through every subflow many
-/// times per RTT — at 1400-byte packets and 100 Mbit/s that is ~9000 packets/s,
-/// so 16 packets is under 2 ms, i.e. dozens of rotations per RTT on a typical
-/// path. All subflows therefore stay in flight simultaneously and their windows
-/// still add up.
+/// At 4 packets per run the reordering landed right at QUIC's threshold, so
+/// shrinking the run made it worse, not better. Pinning gives a single shard →
+/// single worker → strict order. Stall protection is retained reactively via
+/// [`UNORDERED_SPILL_BACKLOG`]: only a subflow that is actually queueing (or
+/// dead) causes a move, which is a lesser evil than a blackout.
 ///
-/// Set to `1` to restore per-packet round-robin (only useful if the receiver is
-/// genuinely reorder-proof), or raise it if a specific application is sensitive.
-/// Packets per rotation run for unordered (inner UDP/QUIC) flows.
-///
-/// Smaller than [`TCP_ROTATE_EVERY`] because QUIC tolerates reordering far
-/// better than TCP does: it carries explicit packet numbers and ACK ranges, so
-/// out-of-order arrival is normal operation rather than a loss signal. What it
-/// cannot tolerate is a *gap in time* — a head-of-line stall on one subflow
-/// reads as a catastrophic RTT spike, fires the probe timeout, and collapses
-/// the congestion window.
-///
-/// So for UDP the trade is skewed the other way: rotate sooner (4, was 16) so
-/// fewer packets sit behind any single stall.
-pub const UDP_ROTATE_EVERY: u32 = 4;
+/// Raise this only on paths where stalls are frequent and the inner protocol
+/// is genuinely reorder-proof. It is configurable per end as
+/// `udp_rotate_every` / `--udp-rotate-every`.
+pub const DEFAULT_UNORDERED_ROTATE: u32 = 0;
+
+/// Legacy name for the unordered rotation default, kept as a public alias for
+/// downstream code that referenced the old constant. The scheduler no longer
+/// reads it: it uses the per-end configurable `rotate_unordered` value, which
+/// defaults to [`DEFAULT_UNORDERED_ROTATE`].
+pub const UDP_ROTATE_EVERY: u32 = DEFAULT_UNORDERED_ROTATE;
 
 /// How many consecutive packets an **ordered** flow (inner TCP) keeps on one
 /// subflow before rotating to the next. `0` restores strict pinning.
@@ -445,10 +449,10 @@ pub const UDP_ROTATE_EVERY: u32 = 4;
 /// packets, 64 packets is ~96 KB — about 1.5 ms at 500 Mbit/s — so there are
 /// still hundreds of rotations per RTT and all subflows stay in flight.
 ///
-/// Raise it if an application is unusually reorder-sensitive (or set `0` to pin,
-/// accepting the single-subflow ceiling); lower it toward
-/// [`UDP_ROTATE_EVERY`] if the subflows have very similar RTTs and you want a
-/// more even spread.
+/// Raise it if an application is unusually reorder-sensitive (or set `0` to
+/// pin, accepting the single-subflow ceiling). It is deliberately independent
+/// of [`DEFAULT_UNORDERED_ROTATE`]: QUIC/video flows have a different
+/// reordering budget than inner TCP.
 /// Default is **0 (pinned)**: see the rationale in
 /// [`DEFAULT_ORDERED_ROTATE`]. Only enable it when `window / RTT` is actually
 /// the binding constraint.
@@ -481,17 +485,19 @@ pub const DEFAULT_ORDERED_ROTATE: u32 = 0;
 /// is the lesser evil.
 pub const ORDERED_SPILL_BACKLOG: usize = 32;
 
-/// Backlog at which an **unordered** flow abandons its current subflow for the
+/// Backlog at which an **unordered** flow abandons its pinned subflow for the
 /// least loaded one.
 ///
-/// Unordered flows were previously scheduled purely by "pick the least loaded,
-/// tie-break by hash": correct while every subflow reports 0, but a subflow
-/// whose socket is congested yet still draining slowly stays eligible, so a
-/// QUIC flow keeps feeding the one connection that is behind. Giving unordered
-/// traffic an explicit spill threshold — a lower one than ordered traffic gets,
-/// since it can absorb the resulting reordering — is what keeps its latency
-/// from tracking the worst subflow.
-pub const UNORDERED_SPILL_BACKLOG: usize = 8;
+/// Now that UDP flows are pinned, this threshold is the *only* thing that
+/// moves them. It used to be 8, tuned for a scheduler that scattered every
+/// flow anyway; with pinning, a value that low makes a momentary burst bounce
+/// a healthy video flow onto another subflow and manufacture exactly the
+/// reordering we removed. 16 is still low enough to escape a genuine stall
+/// (the old "blackout" case) well before it becomes an RTT-long gap.
+///
+/// It stays below [`ORDERED_SPILL_BACKLOG`] because UDP tolerates the move
+/// better than inner TCP does.
+pub const UNORDERED_SPILL_BACKLOG: usize = 16;
 
 /// Rotation epoch for subflow selection: `counter / every`.
 ///
@@ -590,6 +596,10 @@ pub struct TcpOptions {
     /// Packets per rotation run for **ordered** (inner TCP) flows. `0` pins.
     /// See [`DEFAULT_ORDERED_ROTATE`] for when rotation is worth its cost.
     pub rotate_ordered: u32,
+    /// Packets per rotation run for **unordered** (inner UDP / QUIC / video)
+    /// flows. `0` pins, which is the default and the only setting that keeps
+    /// QUIC's loss detector quiet. See [`DEFAULT_UNORDERED_ROTATE`].
+    pub rotate_unordered: u32,
     /// Seconds to wait between reconnect attempts. `0` means
     /// [`DEFAULT_RECONNECT_INTERVAL`].
     pub reconnect_interval: u64,
@@ -1485,7 +1495,11 @@ impl TcpHub {
                     // Same epoch division as the client's `send_hint`.
                     let spin = rotation_epoch(
                         self.spins.next(h.hash),
-                        rotate_every(self.opts.rotate_ordered, UDP_ROTATE_EVERY, h.ordered),
+                        rotate_every(
+                            self.opts.rotate_ordered,
+                            self.opts.rotate_unordered,
+                            h.ordered,
+                        ),
                     );
                     let backlogs: Vec<usize> =
                         peers.iter().map(|p| backlog(outbound.get(p))).collect();
@@ -1553,6 +1567,8 @@ pub struct TcpClient {
     spins: SpinTable,
     /// Packets per rotation run for ordered (inner TCP) flows; `0` pins.
     rotate_ordered: u32,
+    /// Packets per rotation run for unordered flows; `0` pins (default).
+    rotate_unordered: u32,
 }
 
 impl TcpClient {
@@ -1608,6 +1624,7 @@ impl TcpClient {
             subflows,
             spins: SpinTable::new(),
             rotate_ordered: opts.rotate_ordered,
+            rotate_unordered: opts.rotate_unordered,
         });
 
         for (idx, reader) in readers.into_iter().enumerate() {
@@ -1723,12 +1740,16 @@ impl TcpClient {
             ));
         }
         let n = self.subflows.max(1);
-        // Divide so `spin` only changes every UDP_ROTATE_EVERY / TCP_ROTATE_EVERY
-        // packets: see those constants for why a per-packet counter is
-        // counter-productive, and why ordered flows rotate at all.
+        // Divide so `spin` only changes every `rotate_every` packets. Both
+        // protocols default to 0 (pinned); see DEFAULT_UNORDERED_ROTATE for
+        // why scattering a QUIC/video flow is actively harmful.
         let spin = rotation_epoch(
             self.spins.next(hint.hash),
-            rotate_every(self.rotate_ordered, UDP_ROTATE_EVERY, hint.ordered),
+            rotate_every(
+                self.rotate_ordered,
+                self.rotate_unordered,
+                hint.ordered,
+            ),
         );
         // One lock acquisition, not two: picking the subflow and taking its
         // sender both need the same snapshot, and this is per-packet.
@@ -2048,15 +2069,18 @@ mod tests {
         assert_eq!(rotation_epoch(12345, 0), 0);
     }
 
-    /// Ordered flows rotate far more slowly than unordered ones, which is what
-    /// keeps a run intact and reordering confined to run boundaries.
+    /// With the default `0` for both protocols, *neither* rotates: that is
+    /// what keeps QUIC/video and inner TCP free of reordering. A non-zero
+    /// period still works for operators who explicitly ask for rotation.
     #[test]
-    fn rotation_epoch_ordered_is_slower() {
-        assert_eq!(rotation_epoch(UDP_ROTATE_EVERY, UDP_ROTATE_EVERY), 1);
-        // 64 unordered packets is epoch 4; the same count of ordered packets
-        // (at the default `every`) is still epoch 0.
-        assert_eq!(rotation_epoch(UDP_ROTATE_EVERY, 0), 0);
+    fn rotation_epoch_defaults_are_pinned() {
+        assert_eq!(DEFAULT_UNORDERED_ROTATE, 0);
+        assert_eq!(DEFAULT_ORDERED_ROTATE, 0);
+        assert_eq!(rotation_epoch(0, DEFAULT_UNORDERED_ROTATE), 0);
+        assert_eq!(rotation_epoch(10_000, DEFAULT_UNORDERED_ROTATE), 0);
+        // Explicit rotation is still available.
         assert_eq!(rotation_epoch(64, 64), 1);
+        assert_eq!(rotation_epoch(128, 64), 2);
     }
 
     /// An ordered flow changes subflow only when its epoch changes: several
@@ -2093,32 +2117,59 @@ mod tests {
         assert_eq!(t.next(0xbbbb), 2);
     }
 
-    /// An unordered flow (QUIC) abandons a slow subflow rather than letting its
-    /// latency track the worst one.
+    /// An unordered flow (QUIC / video) abandons a *stalled* subflow rather
+    /// than sitting out a whole RTT. This is the reactive counterpart to
+    /// pinning: healthy flows never move, congested ones do.
     #[test]
     fn unordered_flow_spills_when_slow() {
-        // Subflow 2 is congested but still draining, so a pure "least loaded"
-        // rule would still consider it if everything else were busier. Here the
-        // explicit threshold must exclude it.
         let backlogs = [0usize, 0, UNORDERED_SPILL_BACKLOG + 1, 0];
-        let idx = pick_subflow(&backlogs, 0, rotation_epoch(0, UDP_ROTATE_EVERY), false);
-        assert_ne!(idx, 2, "fed the slow subflow");
+        let idx = pick_subflow(&backlogs, 0, rotation_epoch(0, DEFAULT_UNORDERED_ROTATE), false);
+        assert_ne!(idx, 2, "fed the stalled subflow");
     }
 
-    /// Unordered flows rotate sooner than ordered ones: QUIC reorders fine but
-    /// cannot tolerate a stall, so fewer packets should sit behind any one.
+    /// The core regression test for video stutter: a QUIC flow must stay on
+    /// ONE subflow for its entire life while everything is healthy, no matter
+    /// how many packets it sends. Otherwise the inbound side dispatches its
+    /// frames to several workers by subflow index and they arrive reordered.
     #[test]
-    fn unordered_rotates_sooner_than_ordered() {
-        assert!(UDP_ROTATE_EVERY < 16, "unordered runs should be short");
-        // Sanity: with a run of `UDP_ROTATE_EVERY` packets the epoch advances.
-        assert_eq!(rotation_epoch(UDP_ROTATE_EVERY, UDP_ROTATE_EVERY), 1);
+    fn unordered_flow_is_pinned_while_healthy() {
+        let backlogs = [0usize, 0, 0, 0];
+        let hash = 0x9e37_79b9;
+        let first = pick_subflow(&backlogs, hash, 0, false);
+        for counter in [0u32, 1, 4, 16, 1000, u32::MAX / 2] {
+            let spin = rotation_epoch(counter, DEFAULT_UNORDERED_ROTATE);
+            assert_eq!(spin, 0, "default must never advance the epoch");
+            assert_eq!(
+                pick_subflow(&backlogs, hash, spin, false),
+                first,
+                "flow moved at packet {counter} without a stall"
+            );
+        }
+        // Different flows still spread, so subflows are not wasted.
+        let mut seen = std::collections::HashSet::new();
+        for h in 0..64u32 {
+            seen.insert(pick_subflow(&backlogs, h.wrapping_mul(0x0100_0193), 0, false));
+        }
+        assert_eq!(seen.len(), backlogs.len(), "flows did not spread by hash");
+    }
+
+    /// Operators can still opt into run-based scattering on paths where a
+    /// stall is more damaging than reordering.
+    #[test]
+    fn explicit_unordered_rotation_still_scatters() {
+        const EVERY: u32 = 4;
+        let backlogs = [0usize, 0, 0, 0];
+        let hash = 0x1234_5678;
+        let a = pick_subflow(&backlogs, hash, rotation_epoch(0, EVERY), false);
+        let b = pick_subflow(&backlogs, hash, rotation_epoch(EVERY, EVERY), false);
+        assert_ne!(a, b, "explicit rotation should move the flow at a run boundary");
     }
 
     /// An ordered flow abandons a backed-up subflow rather than queueing.
     #[test]
     fn ordered_flow_spills_when_backed_up() {
         let backlogs = [0usize, 0, ORDERED_SPILL_BACKLOG + 1, 0];
-        let epoch = rotation_epoch(0, true);
+        let epoch = rotation_epoch(0, TCP_ROTATE_EVERY);
         let idx = pick_subflow(&backlogs, 0, epoch, true);
         assert_ne!(idx, 2, "stayed on the congested subflow");
     }
@@ -2132,6 +2183,7 @@ mod tests {
             padding: 0,
             window: 4 * 1024 * 1024,
             rotate_ordered: DEFAULT_ORDERED_ROTATE,
+            rotate_unordered: DEFAULT_UNORDERED_ROTATE,
             reconnect_interval: interval,
             reconnect_max: max,
         }

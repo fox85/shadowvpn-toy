@@ -144,7 +144,8 @@ pub const TCP_CC_NAME: &str = "bbr";
 /// Keep it small and fixed. 16 KiB is ~1.3 ms at 100 Mbit/s.
 pub const TCP_NOTSENT_LOWAT_BYTES: u32 = 16 * 1024;
 
-/// `TCP_CONGESTION` / `TCP_NOTSENT_LOWAT` option numbers on Linux.
+/// `TCP_CONGESTION` / `TCP_NOTSENT_LOWAT` / `TCP_QUICKACK` option numbers on
+/// Linux.
 ///
 /// Pinned here rather than taken from `libc` because they are stable kernel ABI
 /// but not universally wrapped by every libc release we build against.
@@ -152,6 +153,11 @@ pub const TCP_NOTSENT_LOWAT_BYTES: u32 = 16 * 1024;
 mod linux_tcp {
     pub const TCP_CONGESTION: libc::c_int = 13;
     pub const TCP_NOTSENT_LOWAT: libc::c_int = 25;
+    /// Ask for an immediate ACK instead of a delayed one. Linux clears this
+    /// after the next ACK, so it is a one-shot hint rather than a persistent
+    /// mode; it shortens the initial window growth and the first recovery
+    /// after a loss, which is where a real-time stream feels the stall most.
+    pub const TCP_QUICKACK: libc::c_int = 12;
     /// Like `SO_RCVBUF` but ignores `net.core.rmem_max`; needs `CAP_NET_ADMIN`.
     /// VPN processes normally run as root, so this is usually available.
     pub const SO_RCVBUFFORCE: libc::c_int = 33;
@@ -361,6 +367,25 @@ fn tune_tcp_linux(fd: std::os::fd::RawFd, window: usize) {
         if rc != 0 {
             log::debug!(
                 "could not set TCP_NOTSENT_LOWAT: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // Delayed ACKs (up to ~200 ms on Linux) stretch the outer TCP's RTT
+        // sample and slow down loss recovery. A real-time UDP-in-TCP stream
+        // has no retransmit timer of its own, so every extra RTT of stall is
+        // visible as a video freeze. This is advisory and one-shot; failure
+        // is harmless and must not be noisy.
+        let quickack: u32 = 1;
+        let qrc = libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            linux_tcp::TCP_QUICKACK,
+            &quickack as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        );
+        if qrc != 0 {
+            log::debug!(
+                "could not set TCP_QUICKACK: {}",
                 std::io::Error::last_os_error()
             );
         }

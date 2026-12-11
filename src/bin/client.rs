@@ -149,6 +149,15 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
                 cfg.tcp_rotate_every
             );
         }
+        if cfg.udp_rotate_every == 0 {
+            info!("QUIC / video   : PINNED to one subflow (no reordering)");
+        } else {
+            warn!(
+                "QUIC / video   : rotate every {} packets — this reorders a single \
+                 UDP flow and can make video stutter (set udp_rotate_every: 0)",
+                cfg.udp_rotate_every
+            );
+        }
     }
     if cfg.cipher.is_none() {
         // Loud on purpose: `cipher=none` sends IP packets in the clear, and that
@@ -206,6 +215,7 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
                 padding: cfg.padding,
                 window: cfg.tcp_window,
                 rotate_ordered: cfg.tcp_rotate_every,
+                rotate_unordered: cfg.udp_rotate_every,
                 reconnect_interval: cfg.reconnect_interval,
                 reconnect_max: cfg.reconnect_max,
             },
