@@ -2,6 +2,73 @@
 
 基于上游 `madeye/shadowvpn`（UDP PSK 用户态 VPN，shadowsocks AEAD UDP 线格式）改造。
 
+## 本轮：修复 TCP-in-TCP 同样「抖动后锁死、关标签页才恢复」
+
+### 症状
+
+QUIC（UDP-in-TCP）修好后，**TCP-in-TCP 视频流**出现完全相同的波形：网络抖动
+跌到接近 0 → 之后一直 ~20 Mbps，同标签页内换视频无效 → 关闭标签页重新打开
+才恢复到 >100 Mbps。
+
+### 为什么 QUIC 那轮修复覆盖不到它
+
+QUIC 那轮改的是「逐包 spill 决策导致持续乱序」，靠 `epoch` 每 64 包变一次
+来打破。但 **inner TCP 默认 `tcp_rotate_every = 0`**，
+`rotation_epoch(counter, 0)` 恒等于 **0**——而 `binding_or_compute` 正是拿
+`epoch` 当缓存键，`epochs[i]` 初始值也是 0。于是：
+
+```
+inner TCP flow → epoch 恒 0 → binding 只算一次，进程生命周期内永不重算
+```
+
+再叠加第二个问题：`SpinTable` 原来按 `flow_hash % 64` 索引 binding，
+**同一个 slot 的所有 flow 共享一个绑定**。64 个 slot 对几十条连接必然碰撞，
+一批 inner TCP 连接被全部钉在同一条子流上。
+
+两者合起来就是「按 flow 绑定、不会自愈的状态」：抖动让那条子流降速 → 外层
+TCP 长期 app-limited → BBR `BtlBw` 采样衰减 → 内层 TCP cwnd 爬不回来。
+**新建连接换源端口 → 新 5 元组 → 新 hash → 落到别的 slot**，所以关标签页
+重开立刻恢复；同标签页复用同一条 TCP 连接（新视频只是新 HTTP 请求），
+hash 不变，永远出不来。
+
+### 修正
+
+| 项 | 旧 | 新 |
+| --- | --- | --- |
+| binding 归属 | `flow_hash % 64` 共享 | `SpinTable.tags` 记录占用该 slot 的 `flow_hash`，**每条 flow 独占自己的绑定**；slot 数 64 → **4096** 降低碰撞 |
+| 钉住流的重评估 | 永不（`epoch` 恒 0） | 新增 `PINNED_HEALTH_EVERY = 512` 的慢速 health tick；健康时 `hash % n` 仍落同一条子流，**零乱序**，只有降级/死亡才迁移一次 |
+| 子流死亡 | 等下一个 tick | `binding_or_compute` 每包跑一次 `healthy`（只查 writer 是否存在，**不看瞬时 backlog**，避免重演逐包横跳）→ 立即重决策一次并锁定 |
+| ACK 被数据挡住 | 写批次按到达顺序 append | **稳定分区**：≤512 B 的 ACK/控制帧先写，大帧后写；同类内部顺序不变，故数据段不乱序，零额外分配 |
+
+**关键取舍**：health tick 不是轮转。`pick_subflow` 收到的 `spin` 仍是 0，
+`tcp_rotate_every` 默认值保持 0，内层 TCP 仍然严格有序；只是绑定不再
+「一次定终身」。QUIC 路径仍用 64 包轮转 epoch，行为不变。
+
+小包阈值 512 的依据：内层纯 ACK 是 40–52 B IP 包，加 salt 32 + tag 16 +
+可选 obfs 头 + `MAX_PADDING = 255` 后最坏约 355 B；数据帧从约 1400 B 起，
+两档在任何 padding 下都不重叠。
+
+### 边界
+
+外层仍是 TCP，丢段必重传、其后数据必须等待；上游 `madeye/shadowvpn`
+本身是 UDP PSK VPN，`udp-over-tcp` 也只保证 datagram framing、不改变 HOL。
+本轮消除的是**我们调度器里可自愈性缺失**与**写批次里 ACK 的排队延迟**，
+不是 TCP-in-TCP 的结构性 HOL。真实丢包路径上仍会 stall；BBRv1 每 ~10 秒
+的 `PROBE_RTT` 短促下探也仍在。要彻底去掉双层 HOL 只能换 UDP 载波。
+
+### 测试
+
+新增 4 个：`pinned_flows_do_not_inherit_another_flows_binding`（核心回归，
+人为制造 slot 碰撞）、`pinned_flow_rebinds_once_when_subflow_dies`、
+`pinned_health_tick_is_slow_and_stays_put_when_healthy`、
+`small_frames_prioritised_without_reordering_data`。既有 4 个
+`binding_or_compute` 调用补上 `healthy` 参数。`transport.rs` 共 26 个测试。
+
+本环境无 Rust 工具链，**未做真实编译验证**；已完成全量括号配平、
+`healthy`/`compute` 闭包捕获、`Buf` 生命周期与 `BufPool` 容量核对。
+
+---
+
 ## 本轮：修复「抖动后永久锁死在 20 Mbps，只有关标签页才恢复」
 
 ### 症状

@@ -566,9 +566,40 @@ fn rotate_every(ordered_every: u32, unordered_every: u32, ordered: bool) -> u32 
 }
 
 /// Number of independent rotation counters.
-const SPIN_SLOTS: usize = 64;
+///
+/// Large enough that two active flows rarely collide. A collision is no longer
+/// harmful (the `tags` array below makes each binding belong to exactly one
+/// flow), but a bigger table keeps the counters from being shared too.
+const SPIN_SLOTS: usize = 4096;
 
-/// Per-flow rotation counters.
+/// Packets between **health re-evaluations** for a pinned (ordered) flow.
+///
+/// `rotation_epoch(counter, 0)` is always `0`. Using that value directly as
+/// the binding-cache key made an inner-TCP flow's subflow decision
+/// **permanent**: once chosen it was never recomputed for the life of the
+/// process. If that subflow degraded after a network wobble, the flow stayed
+/// on it forever — the outer TCP connection went app-limited, BBR's `BtlBw`
+/// estimate decayed, and the inner TCP cwnd never climbed back. Only a new
+/// inner connection (new source port → new 5-tuple → new `flow_hash`, landing
+/// in a different slot) recovered, which is exactly the "close the tab and
+/// reopen" symptom.
+///
+/// A pinned flow therefore gets a slow re-evaluation tick. Healthy flows still
+/// resolve to the same subflow every time (`hash % n`), so there is **no
+/// reordering**; only a genuinely backed-up or dead subflow causes one move.
+/// This is a health check, not rotation — `pick_subflow` still receives
+/// `spin = 0`.
+pub const PINNED_HEALTH_EVERY: u32 = 512;
+
+/// Threshold below which a frame is treated as a control/ACK frame for
+/// write-batch prioritisation. An inner-TCP pure ACK is a 40–52 byte IP
+/// packet; after salt (32), tag (16), an optional obfs header and up to
+/// `MAX_PADDING = 255` random bytes the worst case is about 355 bytes.
+/// A data frame starts around 1400 bytes. 512 cleanly separates the two
+/// classes at every padding value, without having to decode the frame.
+pub const SMALL_FRAME_MAX: usize = 512;
+
+/// Per-flow rotation counters **and** per-flow subflow bindings.
 ///
 /// ## Why not one global counter
 ///
@@ -579,20 +610,25 @@ const SPIN_SLOTS: usize = 64;
 /// inner TCP punishes (duplicate ACKs, spurious fast retransmit, halved window),
 /// and it is why enabling rotation could make throughput *worse*.
 ///
-/// Indexed by `flow_hash % SPIN_SLOTS` so a flow advances its own counter. Two
-/// flows sharing a slot merely rotate somewhat faster than configured, which is
-/// harmless.
+/// ## Why bindings, and why tagged
 ///
-/// The table also caches the **chosen subflow for the current rotation epoch**.
-/// This is essential: `pick_subflow` consults each subflow's instantaneous
-/// queue depth, and at high rates that depth fluctuates above and below the
-/// spill threshold on every single packet. Recomputing the choice per packet
-/// made one QUIC flow hop between subflows continuously, which QUIC reads as
-/// sustained loss — its congestion window collapsed and never recovered until
-/// the browser destroyed the connection (close the tab). One decision per
-/// epoch, reused for every packet in the run, removes that hysteresis.
+/// `pick_subflow` consults each subflow's instantaneous queue depth. At high
+/// rates that depth fluctuates above and below the spill threshold on every
+/// single packet, so recomputing the choice per packet made one flow hop
+/// between subflows continuously — QUIC read it as sustained loss and inner
+/// TCP read it as duplicate ACKs. One decision per epoch, reused for every
+/// packet in the run, removes that hysteresis.
+///
+/// The original table indexed bindings only by `flow_hash % SPIN_SLOTS`, so
+/// **all flows sharing a slot also shared one binding**. With 64 slots that was
+/// common: every inner-TCP connection hashing into a slot was pinned to the
+/// same subflow, and because a pinned flow's epoch is constant the binding was
+/// never recomputed. `tags` records which flow owns each slot's binding, so a
+/// flow never inherits another flow's decision.
 pub struct SpinTable {
     slots: [AtomicU32; SPIN_SLOTS],
+    /// `flow_hash + 1` of the flow that owns this slot's binding; `0` = none.
+    tags: [AtomicU32; SPIN_SLOTS],
     /// Epoch for which `binds[i]` is valid.
     epochs: [AtomicU32; SPIN_SLOTS],
     /// Bound subflow index + 1; `0` means "not decided for this epoch yet".
@@ -604,6 +640,7 @@ impl SpinTable {
     pub fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| AtomicU32::new(0)),
+            tags: std::array::from_fn(|_| AtomicU32::new(0)),
             epochs: std::array::from_fn(|_| AtomicU32::new(0)),
             binds: std::array::from_fn(|_| AtomicU32::new(0)),
         }
@@ -618,23 +655,47 @@ impl SpinTable {
     /// Return the subflow chosen for `epoch`, computing it **at most once per
     /// epoch** even when many packets race on the same slot.
     ///
-    /// `compute` is only called when no decision exists yet; concurrent first
-    /// packets may all run it, but a single `compare_exchange` winner fixes
+    /// `healthy` is re-checked on every packet: a bound subflow whose writer
+    /// has gone away (reconnect / force-reset) triggers an immediate
+    /// re-decision instead of waiting for the next epoch. It must be cheap and
+    /// must not depend on instantaneous queue depth — that is what caused the
+    /// per-packet flapping in the first place.
+    ///
+    /// `compute` is only called when no valid decision exists. Concurrent
+    /// first packets may all run it, but one `compare_exchange` winner fixes
     /// the result and every other packet reads that same value.
     pub fn binding_or_compute(
         &self,
         flow_hash: u32,
         epoch: u32,
+        healthy: impl Fn(usize) -> bool,
         compute: impl FnOnce() -> usize,
     ) -> usize {
         let i = (flow_hash % SPIN_SLOTS as u32) as usize;
+        let tag = flow_hash.wrapping_add(1);
+
+        // Claim the slot for this flow. A different flow must never inherit a
+        // binding (or an epoch counter) computed for someone else.
+        if self.tags[i].load(Ordering::Relaxed) != tag {
+            self.tags[i].store(tag, Ordering::Relaxed);
+            self.slots[i].store(0, Ordering::Relaxed);
+            self.epochs[i].store(epoch, Ordering::Relaxed);
+            self.binds[i].store(0, Ordering::Relaxed);
+        }
         if self.epochs[i].load(Ordering::Relaxed) != epoch {
             self.epochs[i].store(epoch, Ordering::Relaxed);
             self.binds[i].store(0, Ordering::Relaxed);
         }
+
         let bound = self.binds[i].load(Ordering::Relaxed);
         if bound != 0 {
-            return (bound - 1) as usize;
+            let idx = (bound - 1) as usize;
+            if healthy(idx) {
+                return idx;
+            }
+            // The bound subflow died: allow exactly one re-decision for this
+            // epoch, then hold the new choice again.
+            self.binds[i].store(0, Ordering::Relaxed);
         }
         let idx = compute();
         let encoded = (idx + 1) as u32;
@@ -656,6 +717,11 @@ impl SpinTable {
     /// flapping per packet while the replacement comes up.
     pub fn rebind(&self, flow_hash: u32, epoch: u32, idx: usize) {
         let i = (flow_hash % SPIN_SLOTS as u32) as usize;
+        let tag = flow_hash.wrapping_add(1);
+        if self.tags[i].load(Ordering::Relaxed) != tag {
+            self.tags[i].store(tag, Ordering::Relaxed);
+            self.slots[i].store(0, Ordering::Relaxed);
+        }
         self.epochs[i].store(epoch, Ordering::Relaxed);
         self.binds[i].store((idx + 1) as u32, Ordering::Relaxed);
     }
@@ -1334,6 +1400,23 @@ where
     }
 }
 
+/// Stable split of a write batch into small (ACK/control) and large (data)
+/// frames. Order within each class is preserved, so caller can emit `small`
+/// before `large` without reordering data segments.
+fn partition_small_first(
+    batch: &mut Vec<Buf>,
+    small: &mut Vec<Buf>,
+    large: &mut Vec<Buf>,
+) {
+    for b in batch.drain(..) {
+        if b.len() <= SMALL_FRAME_MAX {
+            small.push(b);
+        } else {
+            large.push(b);
+        }
+    }
+}
+
 /// Drive one connection's write half: coalesce queued frames into one write.
 ///
 /// The first frame is awaited (so an idle connection costs nothing); whatever
@@ -1347,10 +1430,16 @@ async fn tcp_write_loop(
     padding: usize,
 ) {
     let mut batch: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
+    // Reused scratch for the stable small/large partition below, so
+    // prioritisation costs no per-batch allocation.
+    let mut small: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
+    let mut large: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
     let mut out: Vec<u8> = Vec::with_capacity(READ_BUF_BYTES);
 
     loop {
         batch.clear();
+        small.clear();
+        large.clear();
         out.clear();
 
         // Ends on force-reset too, so this task drops its `Arc<TcpStream>`
@@ -1370,8 +1459,22 @@ async fn tcp_write_loop(
             return; // every sender is gone
         }
 
+        // Inner TCP's pure ACKs are tiny, but a write batch can hold up to
+        // WRITE_BATCH_FRAMES data frames ahead of them. Since TCP is a byte
+        // stream, `append_frame` order *is* the order on the wire: an ACK
+        // trapped behind ~64 KB of data arrives tens of milliseconds late,
+        // inflating the inner RTT and, after a wobble, provoking a spurious
+        // RTO that resets cwnd to one segment. That is a big part of why
+        // TCP-in-TCP collapses to a low rate and then recovers so slowly.
+        //
+        // Stable partition: small frames move ahead of large ones, but order
+        // *within* each class is preserved. Data segments therefore keep their
+        // exact sequence, so this cannot manufacture the reordering inner TCP
+        // punishes; ACKs merely arrive earlier, which is harmless.
+        partition_small_first(&mut batch, &mut small, &mut large);
+
         let mut dropped = 0usize;
-        for payload in batch.iter() {
+        for payload in small.iter().chain(large.iter()) {
             if !append_frame(&mut out, &payload[..], padding) {
                 dropped += 1;
             }
@@ -1711,28 +1814,39 @@ impl TcpHub {
             self.opts.rotate_unordered,
             h.ordered,
         );
-        let run = rotation_epoch(self.spins.next(h.hash), every);
-        // `run` is the clean rotation epoch used by `pick_subflow`. The cache
-        // key additionally folds in the size of the live set: on a reconnect
-        // it changes, forcing one fresh decision instead of a cached index
-        // silently pointing at a *different* peer after the list shrinks.
-        let cache_key = run ^ (live.len() as u32).wrapping_mul(0x9e37_79b9);
-        let mut idx = self.spins.binding_or_compute(h.hash, cache_key, || {
-            let backlogs: Vec<usize> =
-                live.iter().map(|p| backlog(outbound.get(p))).collect();
-            pick_subflow(&backlogs, h.hash, run, h.ordered)
-        });
-        if idx >= live.len() {
-            let fresh = pick_subflow(
-                &live.iter().map(|p| backlog(outbound.get(p))).collect::<Vec<_>>(),
-                h.hash,
-                run,
-                h.ordered,
-            );
-            self.spins.rebind(h.hash, cache_key, fresh);
-            idx = fresh;
-        }
-        live.get(idx).and_then(|p| outbound.get(p)).cloned()
+        let counter = self.spins.next(h.hash);
+        let run = rotation_epoch(counter, every);
+        // A pinned (inner-TCP) flow has `every == 0`, so `run` is constant 0
+        // and would make the binding permanent. Give it a slow health tick
+        // instead: recompute at most once per PINNED_HEALTH_EVERY packets,
+        // which still resolves to the same subflow while healthy (no
+        // reordering) but lets it leave a degraded one. Rotating flows keep
+        // their own epoch so every run gets a fresh decision.
+        let health_tick = if every == 0 {
+            rotation_epoch(counter, PINNED_HEALTH_EVERY)
+        } else {
+            run
+        };
+        // Folding the live-set size into the cache key forces one fresh
+        // decision right after a reconnect, instead of a cached index silently
+        // pointing at a *different* peer after the list shrinks.
+        let cache_key = health_tick ^ (live.len() as u32).wrapping_mul(0x9e37_79b9);
+        let idx = self.spins.binding_or_compute(
+            h.hash,
+            cache_key,
+            // A dead writer is a real fault; instantaneous backlog is not.
+            // Checking only liveness avoids reintroducing per-packet flapping.
+            |idx| live.get(idx).and_then(|p| outbound.get(p)).is_some(),
+            || {
+                let backlogs: Vec<usize> =
+                    live.iter().map(|p| backlog(outbound.get(p))).collect();
+                pick_subflow(&backlogs, h.hash, run, h.ordered)
+            },
+        );
+        live.get(idx)
+            .and_then(|p| outbound.get(p))
+            .cloned()
+            .or_else(|| outbound.get(&preferred).cloned())
     }
 
     /// Queue a **pooled** frame. Nothing is allocated or copied: the `Buf`
@@ -1994,25 +2108,30 @@ impl TcpClient {
             self.rotate_unordered,
             hint.ordered,
         );
-        let epoch = rotation_epoch(self.spins.next(hint.hash), every);
+        let counter = self.spins.next(hint.hash);
+        let run = rotation_epoch(counter, every);
+        // See `TcpHub::choose_tx`: a pinned inner-TCP flow needs a slow health
+        // tick or its subflow binding never changes for the whole process.
+        let epoch = if every == 0 {
+            rotation_epoch(counter, PINNED_HEALTH_EVERY)
+        } else {
+            run
+        };
         let outbound = self.outbound.read().await;
         // One decision per epoch, then every packet in the run reuses it.
         // See [`SpinTable`] for why per-packet recomputation is catastrophic
-        // for a single QUIC connection.
-        let mut idx = self.spins.binding_or_compute(hint.hash, epoch, || {
-            let backlogs: Vec<usize> = (0..n)
-                .map(|i| backlog(slot_of(&outbound, i)))
-                .collect();
-            pick_subflow(&backlogs, hint.hash, epoch, hint.ordered)
-        });
-        if idx >= n || slot_of(&outbound, idx).is_none() {
-            let backlogs: Vec<usize> = (0..n)
-                .map(|i| backlog(slot_of(&outbound, i)))
-                .collect();
-            let fresh = pick_subflow(&backlogs, hint.hash, epoch, hint.ordered);
-            self.spins.rebind(hint.hash, epoch, fresh);
-            idx = fresh;
-        }
+        // for a single connection (QUIC's cwnd collapse / inner-TCP dup ACKs).
+        let idx = self.spins.binding_or_compute(
+            hint.hash,
+            epoch,
+            |idx| idx < n && slot_of(&outbound, idx).is_some(),
+            || {
+                let backlogs: Vec<usize> = (0..n)
+                    .map(|i| backlog(slot_of(&outbound, i)))
+                    .collect();
+                pick_subflow(&backlogs, hint.hash, run, hint.ordered)
+            },
+        );
         outbound.get(idx).and_then(|x| x.as_ref()).cloned()
     }
 
@@ -2456,7 +2575,7 @@ mod tests {
         let epoch = rotation_epoch(0, DEFAULT_UNORDERED_ROTATE);
 
         for _ in 0..64 {
-            let idx = t.binding_or_compute(0x1234, epoch, || {
+            let idx = t.binding_or_compute(0x1234, epoch, |_| true, || {
                 calls.set(calls.get() + 1);
                 2
             });
@@ -2467,7 +2586,7 @@ mod tests {
         // A new epoch re-decides once, then holds again.
         let next_epoch = epoch.wrapping_add(1);
         for _ in 0..64 {
-            assert_eq!(t.binding_or_compute(0x1234, next_epoch, || {
+            assert_eq!(t.binding_or_compute(0x1234, next_epoch, |_| true, || {
                 calls.set(calls.get() + 1);
                 1
             }), 1);
@@ -2496,7 +2615,7 @@ mod tests {
             } else {
                 vec![0, UNORDERED_SPILL_BACKLOG + 1, 1, 0]
             };
-            chosen.push(t.binding_or_compute(hash, epoch, || {
+            chosen.push(t.binding_or_compute(hash, epoch, |_| true, || {
                 pick_subflow(&backlogs, hash, epoch, false)
             }));
         }
@@ -2513,13 +2632,129 @@ mod tests {
         let t = SpinTable::new();
         let hash = 7;
         let epoch = 3;
-        assert_eq!(t.binding_or_compute(hash, epoch, || 2), 2);
+        assert_eq!(t.binding_or_compute(hash, epoch, |_| true, || 2), 2);
         t.rebind(hash, epoch, 0);
         for _ in 0..32 {
-            assert_eq!(t.binding_or_compute(hash, epoch, || 3), 0);
+            assert_eq!(t.binding_or_compute(hash, epoch, |_| true, || 3), 0);
         }
         // New epoch starts fresh.
-        assert_eq!(t.binding_or_compute(hash, 4, || 1), 1);
+        assert_eq!(t.binding_or_compute(hash, 4, |_| true, || 1), 1);
+    }
+
+    /// **TCP-in-TCP regression.** The original table indexed bindings only by
+    /// `flow_hash % SPIN_SLOTS`, so every inner-TCP connection sharing a slot
+    /// inherited one subflow decision. Combined with `every == 0` (a constant
+    /// epoch) that binding was never recomputed: after a wobble degraded one
+    /// subflow, all those connections stayed on it forever. Only a *new*
+    /// connection could recover — new source port, new hash, different slot —
+    /// which is exactly "close the tab and reopen it".
+    #[test]
+    fn pinned_flows_do_not_inherit_another_flows_binding() {
+        let t = SpinTable::new();
+        // Force a collision by using hashes congruent modulo SPIN_SLOTS.
+        let h1 = 7u32;
+        let h2 = 7u32 + SPIN_SLOTS as u32;
+        let epoch = 0; // `every == 0` for inner TCP
+        assert_eq!(t.binding_or_compute(h1, epoch, |_| true, || 1), 1);
+        assert_eq!(
+            t.binding_or_compute(h2, epoch, |_| true, || 3),
+            3,
+            "second flow inherited the first flow's binding"
+        );
+        // The first flow now re-decides for itself (it must not see flow 2's 3).
+        assert_eq!(t.binding_or_compute(h1, epoch, |_| true, || 1), 1);
+    }
+
+    /// A pinned flow must leave a dead subflow **immediately** (not at the
+    /// next health tick), but re-decide only once and then hold again.
+    #[test]
+    fn pinned_flow_rebinds_once_when_subflow_dies() {
+        use std::cell::Cell;
+        let t = SpinTable::new();
+        let hash = 0x51ed;
+        let epoch = 0;
+        let calls = Cell::new(0usize);
+
+        for _ in 0..16 {
+            assert_eq!(
+                t.binding_or_compute(hash, epoch, |_| true, || {
+                    calls.set(calls.get() + 1);
+                    2
+                }),
+                2
+            );
+        }
+        assert_eq!(calls.get(), 1, "healthy flow re-decided per packet");
+
+        // The bound subflow dies: one re-decision, then hold the replacement.
+        assert_eq!(
+            t.binding_or_compute(hash, epoch, |_| false, || {
+                calls.set(calls.get() + 1);
+                0
+            }),
+            0
+        );
+        // Once the new subflow is reported healthy, no more recomputation.
+        for _ in 0..16 {
+            assert_eq!(
+                t.binding_or_compute(hash, epoch, |_| true, || {
+                    calls.set(calls.get() + 1);
+                    1
+                }),
+                0
+            );
+        }
+        assert_eq!(calls.get(), 2, "flapped while the replacement came up");
+    }
+
+    /// The health tick must be slow (so it never causes per-packet
+    /// reordering) and, while healthy, must resolve back to the same subflow.
+    #[test]
+    fn pinned_health_tick_is_slow_and_stays_put_when_healthy() {
+        let backlogs = [0usize, 0, 0, 0];
+        let hash = 0x9e37_79b9;
+        let mut epochs = std::collections::HashSet::new();
+        let mut chosen = std::collections::HashSet::new();
+        for c in 0..(PINNED_HEALTH_EVERY * 3) {
+            let tick = rotation_epoch(c, PINNED_HEALTH_EVERY);
+            epochs.insert(tick);
+            chosen.insert(pick_subflow(&backlogs, hash, 0, true));
+        }
+        assert_eq!(epochs.len(), 3, "health tick fired too often");
+        assert_eq!(chosen.len(), 1, "healthy pinned flow changed subflow");
+        // `every == 0` still means the *rotation* spin never advances.
+        for c in [0u32, 1, 10_000, u32::MAX] {
+            assert_eq!(rotation_epoch(c, DEFAULT_ORDERED_ROTATE), 0);
+        }
+    }
+
+    /// Small (ACK/control) frames move to the front of a write batch, but
+    /// data frames keep their relative order — otherwise prioritising ACKs
+    /// would itself cause the duplicate ACKs inner TCP punishes.
+    #[test]
+    fn small_frames_prioritised_without_reordering_data() {
+        let pool = BufPool::new(2048, 0, 16);
+        let mk = |n: usize, tag: u8| {
+            let mut b = pool.take();
+            b.as_mut_slice()[..n].fill(tag);
+            b.set_len(n);
+            b
+        };
+        let mut batch = vec![
+            mk(1400, 1),
+            mk(64, 2),
+            mk(1400, 3),
+            mk(64, 4),
+            mk(1400, 5),
+        ];
+        let mut small = Vec::new();
+        let mut large = Vec::new();
+        partition_small_first(&mut batch, &mut small, &mut large);
+        assert!(batch.is_empty(), "batch was not drained");
+        let order: Vec<u8> = small.iter().chain(large.iter()).map(|b| b[0]).collect();
+        assert_eq!(order, vec![2, 4, 1, 3, 5]);
+        assert_eq!(small.len(), 2);
+        assert_eq!(large.len(), 3);
     }
 
     /// The server's learned peer list is historical; only endpoints with a
