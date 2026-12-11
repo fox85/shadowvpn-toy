@@ -411,9 +411,16 @@ pub struct FileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gfwlist: Option<PathBuf>,
 
-    /// Path to the China route (CIDR) file (chinadns mode).
+    /// Path to the China route (CIDR) file (chinadns / chnroute mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chnroute: Option<PathBuf>,
+
+    /// Comma-separated IPv4 addresses and/or CIDR ranges that must stay on the
+    /// **direct** path in `chnroute` mode — typically the VPN server's public
+    /// IP. Bare addresses count as `/32`. Takes precedence over the chnroute /
+    /// GeoIP set: these ranges are excluded even when they fall outside it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub precluded_ips: Option<String>,
 
     /// Path to a GeoLite2/GeoIP2 country database (chinadns mode); when set, the
     /// China set is built from it instead of `chnroute`.
@@ -801,7 +808,7 @@ pub struct ClientArgs {
     #[arg(long = "accept-routes")]
     pub accept_routes: bool,
 
-    /// Policy-routing mode: full | gfwlist | chinadns.
+    /// Policy-routing mode: full | gfwlist | chinadns | chnroute.
     #[arg(long = "mode")]
     pub mode: Option<String>,
 
@@ -821,9 +828,16 @@ pub struct ClientArgs {
     #[arg(long = "gfwlist")]
     pub gfwlist: Option<PathBuf>,
 
-    /// Path to the China route (CIDR) file (chinadns mode).
+    /// Path to the China route (CIDR) file (chinadns / chnroute mode).
     #[arg(long = "chnroute")]
     pub chnroute: Option<PathBuf>,
+
+    /// `chnroute` mode only: comma-separated IPv4 addresses / CIDR ranges to
+    /// pre-exclude from the TUN routes, e.g. "203.0.113.7,198.51.100.0/24".
+    /// Higher priority than the chnroute file: these always stay direct. Use it
+    /// to pin the VPN server's public IP(s) before any route is installed.
+    #[arg(long = "precluded-ips", value_name = "LIST")]
+    pub precluded_ips: Option<String>,
 
     /// Path to a GeoLite2/GeoIP2 country database (chinadns mode).
     #[arg(long = "geoip")]
@@ -1089,6 +1103,44 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
     // by the routing logic.
     let chnroute_only = mode == Mode::ChnRoute;
 
+    // `precluded_ips` pins addresses (above all the VPN server's public IP)
+    // onto the direct path. Parse eagerly so a typo is a startup error rather
+    // than a silently unprotected address that would loop VPN traffic back
+    // into the tun.
+    let precluded_raw = args
+        .precluded_ips
+        .clone()
+        .or_else(|| file.precluded_ips.clone());
+    let precluded_ips = match precluded_raw.as_deref() {
+        Some(raw) => crate::policy::chnroute::parse_precluded_ips(raw).map_err(|bad| {
+            ConfigError::Invalid {
+                field: "precluded_ips",
+                message: format!(
+                    "unparsable entries: {} (expected IPv4 addresses or CIDR ranges, comma-separated; IPv6 is not supported by chnroute mode)",
+                    bad.join(", ")
+                ),
+            }
+        })?,
+        None => Vec::new(),
+    };
+    // Excluding the whole address space would leave no tunnel route at all;
+    // fail with an actionable message instead of a silently dead VPN.
+    if precluded_ips.iter().any(|&(_, p)| p == 0) {
+        return Err(ConfigError::Invalid {
+            field: "precluded_ips",
+            message:
+                "0.0.0.0/0 would exclude the entire IPv4 space; list the specific server IP(s) instead"
+                    .to_string(),
+        });
+    }
+    if !precluded_ips.is_empty() && !chnroute_only {
+        warn!(
+            "precluded_ips is only used in chnroute mode; ignoring {} range(s) in {} mode",
+            precluded_ips.len(),
+            mode.name()
+        );
+    }
+
     let pick = |a: &Option<String>, f: &Option<String>, default: &str| -> String {
         a.clone()
             .or_else(|| f.clone())
@@ -1186,6 +1238,11 @@ fn resolve_policy(args: &ClientArgs, file: &FileConfig) -> Result<PolicyConfig, 
         dns_remote,
         gfwlist,
         chnroute,
+        precluded_ips: if chnroute_only {
+            precluded_ips
+        } else {
+            Vec::new()
+        },
         geoip,
         geoip_country: args
             .geoip_country
@@ -1779,6 +1836,7 @@ mod tests {
                 dns_remote: None,
                 gfwlist: None,
                 chnroute: None,
+                precluded_ips: None,
                 geoip: None,
                 geoip_country: None,
                 restore_dns: false,
@@ -2271,6 +2329,77 @@ mod tests {
         assert!(cfg3.policy.mode.needs_dns_proxy());
         assert!(!cfg3.policy.prewarm.is_empty());
         assert!(cfg3.policy.cache_file.is_some());
+    }
+
+    #[test]
+    fn precluded_ips_parses_overrides_and_validates() {
+        let base = ClientArgs {
+            config: None,
+            server: Some("host:1".to_string()),
+            password: Some("pw".to_string()),
+            tun_ip: Some(Ipv4Addr::new(10, 0, 0, 2)),
+            peer_ip: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            mode: Some("chnroute".to_string()),
+            chnroute: Some(PathBuf::from("/tmp/chnroute.txt")),
+            ..ClientArgs::empty()
+        };
+
+        // JSON: bare IP, CIDR with host bits, whitespace, trailing comma.
+        let file: FileConfig = serde_json::from_str(
+            r#"{"precluded_ips":"203.0.113.7, 198.51.100.4/24, 8.8.8.8/32,"}"#,
+        )
+        .unwrap();
+        let cfg = resolve_policy(&base, &file).unwrap();
+        assert_eq!(
+            cfg.policy.precluded_ips,
+            vec![
+                (Ipv4Addr::new(203, 0, 113, 7), 32),
+                (Ipv4Addr::new(198, 51, 100, 0), 24),
+                (Ipv4Addr::new(8, 8, 8, 8), 32),
+            ]
+        );
+
+        // CLI takes precedence over the JSON value (no merging).
+        let mut cli = base.clone();
+        cli.precluded_ips = Some("1.1.1.1".to_string());
+        let cfg2 = resolve_policy(&cli, &file).unwrap();
+        assert_eq!(
+            cfg2.policy.precluded_ips,
+            vec![(Ipv4Addr::new(1, 1, 1, 1), 32)]
+        );
+
+        // A typo is a hard error: silently dropping a server IP would loop
+        // the client's encrypted datagrams back through the tun.
+        let mut bad = base.clone();
+        bad.precluded_ips = Some("1.1.1.1, oops, ::1, 2.2.2.0/33".to_string());
+        assert!(matches!(
+            resolve_policy(&bad, &FileConfig::default()),
+            Err(ConfigError::Invalid {
+                field: "precluded_ips",
+                ..
+            })
+        ));
+
+        // /0 would leave no tunnel route at all.
+        let mut zero = base.clone();
+        zero.precluded_ips = Some("0.0.0.0/0".to_string());
+        assert!(matches!(
+            resolve_policy(&zero, &FileConfig::default()),
+            Err(ConfigError::Invalid {
+                field: "precluded_ips",
+                ..
+            })
+        ));
+
+        // Other modes ignore it entirely — chinadns behaviour stays intact.
+        let mut dns = base;
+        dns.mode = Some("chinadns".to_string());
+        dns.precluded_ips = Some("9.9.9.9".to_string());
+        let cfg3 = resolve_policy(&dns, &FileConfig::default()).unwrap();
+        assert!(cfg3.policy.precluded_ips.is_empty());
+        assert_eq!(cfg3.policy.mode, Mode::ChinaDns);
+        assert!(cfg3.policy.mode.needs_dns_proxy());
+        assert!(!cfg3.policy.prewarm.is_empty());
     }
 
     #[test]

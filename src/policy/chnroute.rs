@@ -1,11 +1,13 @@
-//! China IPv4 route table for **chinadns mode**.
+//! China IPv4 route table for **chinadns / chnroute mode**.
 //!
 //! A [`ChnRoute`] is the set of IPv4 ranges allocated to China (the classic
 //! `chnroute.txt` derived from APNIC delegations). chinadns mode uses it to
 //! decide whether a DNS answer points at a domestic address: if the local
 //! resolver returns an in-China IP the domain is treated as domestic and left on
 //! the direct path; otherwise the clean upstream's answer is trusted and routed
-//! through the tunnel.
+//! through the tunnel. `chnroute` mode instead takes its complement
+//! ([`ChnRoute::complement_prefixes`]) and installs that as tunnel routes, so
+//! routing is decided purely by destination IP with no DNS lookup.
 //!
 //! # File format
 //!
@@ -109,6 +111,89 @@ impl ChnRoute {
     }
 }
 
+/// Parse a comma-separated list of bare IPv4 addresses and/or IPv4 CIDR
+/// ranges into `(network_addr, prefix)` pairs.
+///
+/// Bare addresses count as `/32`; whitespace and empty items are ignored;
+/// host bits in a CIDR are masked off (e.g. `1.2.3.4/24` → `1.2.3.0/24`).
+/// Used for the `precluded_ips` config key, which pins addresses — above all
+/// the VPN server's public IP — onto the direct path ahead of the chnroute
+/// set.
+///
+/// Returns `Err` listing **every** unparsable item so the caller can fail
+/// loudly: silently dropping one entry here would leave a server address
+/// unprotected, and routing it into the tun creates an amplification loop.
+pub fn parse_precluded_ips(input: &str) -> Result<Vec<(Ipv4Addr, u8)>, Vec<String>> {
+    let mut ok = Vec::new();
+    let mut bad = Vec::new();
+    for raw in input.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        match parse_ip_or_cidr(item) {
+            Some(v) => ok.push(v),
+            None => bad.push(item.to_string()),
+        }
+    }
+    if bad.is_empty() {
+        Ok(ok)
+    } else {
+        Err(bad)
+    }
+}
+
+/// Parse `a.b.c.d` (as `/32`) or `a.b.c.d/len`, normalizing to the network
+/// address. IPv6 is intentionally rejected: the chnroute/route machinery is
+/// IPv4-only and never installs IPv6 tunnel routes in this mode.
+fn parse_ip_or_cidr(s: &str) -> Option<(Ipv4Addr, u8)> {
+    let (addr, prefix) = match s.split_once('/') {
+        Some((a, p)) => (a.trim(), p.trim().parse::<u8>().ok()?),
+        None => (s, 32),
+    };
+    let ip = addr.parse::<Ipv4Addr>().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    Some((Ipv4Addr::from(u32::from(ip) & mask), prefix))
+}
+
+/// Convert an IPv4 CIDR into an inclusive `[start, end]` `u32` range.
+pub fn prefix_range(base: Ipv4Addr, prefix: u8) -> Option<(u32, u32)> {
+    if prefix > 32 {
+        return None;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    let start = u32::from(base) & mask;
+    Some((start, start | !mask))
+}
+
+/// Whether two IPv4 CIDR prefixes share at least one address.
+///
+/// Used as the last line of defence before installing a tunnel route: a
+/// `precluded_ips` range must never be covered, even partially, by a prefix
+/// produced by the complement calculation.
+pub fn prefixes_intersect(a: Ipv4Addr, a_len: u8, b: Ipv4Addr, b_len: u8) -> bool {
+    let (a_s, a_e) = match prefix_range(a, a_len) {
+        Some(r) => r,
+        None => return false,
+    };
+    let (b_s, b_e) = match prefix_range(b, b_len) {
+        Some(r) => r,
+        None => return false,
+    };
+    a_s <= b_e && b_s <= a_e
+}
+
 /// IPv4 ranges that must **never** be routed into the tun.
 ///
 /// Without these, the complement of a China route table would also contain
@@ -134,16 +219,7 @@ pub fn protected_v4_cidrs() -> Vec<(Ipv4Addr, u8)> {
 
 /// Convert a CIDR into an inclusive `[start, end]` `u32` range.
 fn cidr_to_range(addr: Ipv4Addr, prefix: u8) -> Option<(u32, u32)> {
-    if prefix > 32 {
-        return None;
-    }
-    let mask = if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - prefix)
-    };
-    let start = u32::from(addr) & mask;
-    Some((start, start | !mask))
+    prefix_range(addr, prefix)
 }
 
 /// Complement of a sorted, merged range list: the gaps between ranges.
@@ -368,5 +444,77 @@ mod tests {
             Some((u32::from(ip("8.8.8.8")), u32::from(ip("8.8.8.8"))))
         );
         assert_eq!(cidr_to_range(ip("8.8.8.8"), 33), None);
+    }
+
+    #[test]
+    fn parses_precluded_ips_mixed_list() {
+        let got = parse_precluded_ips(
+            " 203.0.113.7 , 198.51.100.0/24, ,1.2.3.4/24,8.8.8.8/32,9.9.9.9 ",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (ip("203.0.113.7"), 32),
+                (ip("198.51.100.0"), 24),
+                // host bits masked off
+                (ip("1.2.3.0"), 24),
+                (ip("8.8.8.8"), 32),
+                (ip("9.9.9.9"), 32),
+            ]
+        );
+        assert!(parse_precluded_ips("").unwrap().is_empty());
+        assert!(parse_precluded_ips("  , , ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejects_every_bad_precluded_entry() {
+        // A silent skip here would leave the server address unprotected.
+        let bad = parse_precluded_ips("1.1.1.1, not-an-ip, 2.2.2.0/33, ::1, 3.3.3.3").unwrap_err();
+        assert_eq!(bad, vec!["not-an-ip", "2.2.2.0/33", "::1"]);
+    }
+
+    #[test]
+    fn prefixes_intersect_detects_partial_overlap() {
+        assert!(prefixes_intersect(ip("8.8.8.0"), 24, ip("8.8.8.8"), 32));
+        assert!(prefixes_intersect(ip("0.0.0.0"), 0, ip("203.0.113.7"), 32));
+        assert!(!prefixes_intersect(
+            ip("8.8.8.0"),
+            24,
+            ip("8.8.9.0"),
+            24
+        ));
+    }
+
+    #[test]
+    fn precluded_ips_override_the_chnroute_file() {
+        // Both the bare IP and the CIDR lie OUTSIDE the China set, so without
+        // the override they would be installed as tunnel routes.
+        let china = ChnRoute::from_lines(["1.0.1.0/24"]);
+        let precluded = parse_precluded_ips("8.8.8.8, 203.0.113.0/24").unwrap();
+
+        let without = china.complement_prefixes(&protected_v4_cidrs());
+        assert!(covered(&without, ip("8.8.8.8")));
+        assert!(covered(&without, ip("203.0.113.7")));
+
+        let mut deny = protected_v4_cidrs();
+        deny.extend(precluded.iter().copied());
+        let with = china.complement_prefixes(&deny);
+        assert!(!covered(&with, ip("8.8.8.8")), "bare /32 must stay direct");
+        assert!(
+            !covered(&with, ip("203.0.113.7")),
+            "CIDR range must stay direct"
+        );
+        // Other foreign destinations are unaffected.
+        assert!(covered(&with, ip("1.1.1.1")));
+        assert!(covered(&with, ip("8.8.4.4")));
+        // No installed prefix may intersect a precluded range (belt+braces).
+        for &(base, len) in &with {
+            assert!(
+                !precluded
+                    .iter()
+                    .any(|&(b, p)| prefixes_intersect(base, len, b, p))
+            );
+        }
     }
 }

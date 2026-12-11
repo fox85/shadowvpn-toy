@@ -2,6 +2,93 @@
 
 基于上游 `madeye/shadowvpn`（UDP PSK 用户态 VPN，shadowsocks AEAD UDP 线格式）改造。
 
+## 本轮：`chnroute` 模式新增 `precluded_ips`（优先级高于 chnroute 文件）
+
+### 需求
+
+在 `chnroute` 模式下新增配置项 `precluded_ips`：支持**单个 IP、多个 IP、
+CIDR 段**，用英文逗号 `,` 分隔；**优先级高于 chnroute 文件**；用途是把
+服务端 IP 提前预置排除在 TUN 接口路由之外。
+
+```json
+{
+  "mode": "chnroute",
+  "chnroute": "/etc/shadowvpn/chnroute.txt",
+  "precluded_ips": "203.0.113.7, 8.8.8.8, 198.51.100.0/24"
+}
+```
+```sh
+--precluded-ips "203.0.113.7,8.8.8.8,198.51.100.0/24"
+```
+
+裸 IP 视为 `/32`；CIDR 的主机位会被掩码归零（`1.2.3.4/24` → `1.2.3.0/24`）；
+空白与空项忽略。**仅 `chnroute` 模式生效**，其他模式下忽略并 warn，
+`gfwlist` / `chinadns` 行为完全不变。
+
+### 优先级如何体现
+
+`chnroute` 模式原本是「China 集合取反 → 生成 CIDR 前缀 → 装进 TUN」。
+现在 `precluded_ips` 在取反**之前**并入 deny 集合：
+
+```
+merged(China set ∪ protected ranges ∪ precluded_ips) → invert → CIDR → install
+```
+
+因此即使某个服务端 IP **不在** chnroute 表内（本来会被判定为国外、装进
+TUN），也会被挖掉、保持直连。这正是「优先级高于 chnroute 文件」。
+
+### 三层保护（防止加密包回流成放大环路）
+
+| 层 | 位置 | 作用 |
+| --- | --- | --- |
+| 1 | `spawn_chnroute_only` 的 `deny.extend(...)` | 取反前挖掉，压根不生成覆盖它的前缀 |
+| 2 | `router.exclude(base)` 对 `/32` 项 | 借用 `TunRouter` 已有的单地址排除集 |
+| 3 | `install_prefixes(list, blocked)` | 路由 syscall 前最后检查两段是否相交，命中即拒装 |
+
+第 3 层是独立于补集算法的后盾：新增 `chnroute::prefixes_intersect()` /
+`prefix_range()`，任何**部分重叠**的待装前缀都会被拒绝并 warn。
+
+### 解析与校验（`chnroute::parse_precluded_ips`）
+
+- 返回 `Err(Vec<String>)` 列出**每一个**非法项 → `ConfigError::Invalid`
+  硬报错。理由：静默跳过一个写错的服务端 IP，等于没保护，风险高于拒绝启动
+- IPv6 明确拒绝（`parse::<Ipv4Addr>()` 失败）——本模式的路由体系是 IPv4-only
+- `/0` 单独拒绝：会排除整个 IPv4 空间、一条隧道路由都不剩
+- 补集为空时也新增了 `anyhow::ensure!(prefix_count > 0, ...)` 拒绝启动
+
+`resolve_policy` 里 CLI 覆盖 JSON（整体替换，不合并）；非 chnroute 模式把
+`PolicyConfig.precluded_ips` 置空并 warn。
+
+### 配置接线
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/config.rs` | `FileConfig.precluded_ips: Option<String>`、`ClientArgs` + `--precluded-ips`、`empty()`、解析/校验/warn、`PolicyConfig` 字段；顺带把 `--mode` 帮助文字补上 `chnroute` |
+| `src/policy/mod.rs` | `PolicyConfig.precluded_ips: Vec<(Ipv4Addr,u8)>`、`use std::net::Ipv4Addr`、deny 并入、日志、`install_prefixes` 传 blocked |
+| `src/policy/chnroute.rs` | 新增 `parse_precluded_ips` / `parse_ip_or_cidr` / `prefix_range` / `prefixes_intersect`；`cidr_to_range` 改为委托 `prefix_range` |
+| `src/policy/route.rs` | `install_prefixes` 增加 `blocked` 参数与相交检查 |
+| `README.md` | 配置表新行、流程图、决策表、示例、独立小节 |
+
+`FileConfig` 注释里提到桌面端 `ProfileConfig`（`deny_unknown_fields`）镜像：
+该 crate 不在本仓库内，若 GUI 会写出此字段需同步加 `precluded_ips`。
+`src/uri.rs` 的 `FileConfig { ..Default::default() }` 构造不受影响；该字段
+是字符串而非路径，会随 `shadowvpn://` URI 一起导出（跨设备通用）。
+
+### 测试（新增 6 个，原有全保留）
+
+- `chnroute.rs` +4：混合列表解析与归一化、非法项全量返回、
+  `prefixes_intersect` 部分重叠、**precluded 覆盖 chnroute 表外 IP 的优先级**
+  及「生成的任何前缀都不与 precluded 相交」（共 13 个）
+- `route.rs` +1：blocked 前缀在 syscall 前被拒绝（共 8 个）
+- `config.rs` +1：JSON/CLI 解析与覆盖、非法项报错、`/0` 报错、
+  非 chnroute 模式忽略且 chinadns 侧 DNS 设置不变（共 35 个）
+
+本环境无 Rust 工具链，**未做真实编译验证**；已完成全量括号配平、
+`missing_docs` 核对、所有 `PolicyConfig` / `FileConfig` / `ClientArgs` 字面量
+构造点与 `install_prefixes` 调用点核对。
+
+---
+
 ## 本轮：新增 `chnroute` 模式（纯按 IP 分流，不启动 DNS 子系统）
 
 ### 需求

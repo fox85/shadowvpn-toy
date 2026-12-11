@@ -25,6 +25,7 @@ use std::sync::Mutex;
 
 use log::{debug, warn};
 
+use super::chnroute::prefixes_intersect;
 use super::proxy::IpSink;
 
 /// Add (or delete) a route for `dst/prefix` whose output device is the tun
@@ -93,9 +94,18 @@ impl TunRouter {
     /// Used by `chnroute` mode to pre-route every destination outside the
     /// China set. Returns the number of prefixes actually installed; a single
     /// failure is logged and skipped so one rejected prefix cannot prevent the
-    /// tunnel from coming up. A prefix covering an excluded address (the VPN
-    /// server) is refused outright.
-    pub fn install_prefixes(&self, list: &[(Ipv4Addr, u8)]) -> usize {
+    /// tunnel from coming up.
+    ///
+    /// `blocked` is the user's `precluded_ips` list. It is checked here as the
+    /// **last** gate before the routing syscall, independently of the
+    /// complement calculation: a precluded range must never be covered, even
+    /// partially, by a tunnel prefix. A prefix covering an excluded single
+    /// address (the VPN server) is refused outright as well.
+    pub fn install_prefixes(
+        &self,
+        list: &[(Ipv4Addr, u8)],
+        blocked: &[(Ipv4Addr, u8)],
+    ) -> usize {
         let mut installed = 0usize;
         let mut kept = Vec::new();
         for &(base, prefix) in list {
@@ -105,6 +115,13 @@ impl TunRouter {
             }
             if self.excluded.iter().any(|&x| prefix_contains(base, prefix, x)) {
                 warn!("refusing tunnel prefix {base}/{prefix}: it covers an excluded address");
+                continue;
+            }
+            if blocked
+                .iter()
+                .any(|&(b, p)| prefixes_intersect(base, prefix, b, p))
+            {
+                warn!("refusing tunnel prefix {base}/{prefix}: it overlaps a precluded_ips range");
                 continue;
             }
             match imp::modify_route(self.ifindex, self.tun_ip, IpAddr::V4(base), prefix, true) {
@@ -242,7 +259,23 @@ mod tests {
     #[test]
     fn installing_no_prefixes_is_a_noop() {
         let router = test_router();
-        assert_eq!(router.install_prefixes(&[]), 0);
+        assert_eq!(router.install_prefixes(&[], &[]), 0);
+        assert!(router.prefixes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn blocked_prefix_is_refused_before_syscall() {
+        // test_router has ifindex=0, so a non-blocked prefix would hit the
+        // real routing stack. Only the blocked one is exercised here.
+        let router = test_router();
+        let blocked = [(Ipv4Addr::new(203, 0, 113, 0), 24)];
+        assert_eq!(
+            router.install_prefixes(
+                &[(Ipv4Addr::new(203, 0, 113, 0), 24)],
+                &blocked
+            ),
+            0
+        );
         assert!(router.prefixes.lock().unwrap().is_empty());
     }
 

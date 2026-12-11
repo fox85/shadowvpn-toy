@@ -952,6 +952,7 @@ Relevant config / flags (all client-only; CLI overrides JSON):
 | `dns_remote`  | `--dns-remote`  | clean DNS upstream (reached through the tunnel)           | `8.8.8.8:53`         |
 | `gfwlist`     | `--gfwlist`     | domain-suffix file (gfwlist mode; optional force-tunnel list in chinadns mode) | —                    |
 | `chnroute`    | `--chnroute`    | China CIDR file (chinadns / chnroute mode)                 | —                    |
+| `precluded_ips` | `--precluded-ips` | chnroute mode: comma-separated IPv4 IPs/CIDRs pre-excluded from the TUN routes (overrides `chnroute`) | — |
 | `geoip`       | `--geoip`       | GeoLite2/GeoIP2 `.mmdb`; builds the China set from it     | —                    |
 | `geoip_country` | `--geoip-country` | ISO country code to select from the GeoIP database    | `CN`                 |
 | `prewarm`     | `--no-prewarm`  | pre-resolve common domains into the cache on startup        | built-in list        |
@@ -1011,14 +1012,16 @@ only after a DNS answer arrives. `chnroute` mode decides per **destination IP**
 at startup instead:
 
 ```
-merged(China set ∪ protected ranges) → invert → split into CIDR prefixes
+merged(China set ∪ protected ranges ∪ precluded_ips) → invert
+                                     → split into CIDR prefixes
                                      → install as tunnel routes
 ```
 
 | Destination | Route installed | Path |
 | --- | --- | --- |
 | inside the China set | none | **direct** |
-| outside the China set | CIDR prefix → tun | **tunnel, immediately** |
+| in `precluded_ips` | none, **even if outside the China set** | **direct** |
+| outside the China set and not precluded | CIDR prefix → tun | **tunnel, immediately** |
 
 So connecting straight to `8.8.8.8`, `8.8.4.4`, `1.1.1.1`, `1.0.0.1` — or any
 other non-China IP — goes through the tunnel **without waiting for a DNS
@@ -1031,7 +1034,8 @@ DNS results. UDP/53 is treated exactly like any other packet.
   "server": "vpn.example.com:8388",
   "password": "correct horse battery staple",
   "mode": "chnroute",
-  "chnroute": "/etc/shadowvpn/chnroute.txt"
+  "chnroute": "/etc/shadowvpn/chnroute.txt",
+  "precluded_ips": "203.0.113.7,198.51.100.0/24"
 }
 ```
 
@@ -1041,13 +1045,50 @@ required extra input is the China set (`--chnroute` CIDR file, `--geoip`
 database, or a bundled `GeoLite2-Country.mmdb`). Startup logs how many prefixes
 were installed and how long it took; all of them are removed on exit.
 
+### `precluded_ips` — pin addresses to the direct path ahead of the file
+
+`precluded_ips` is a single comma-separated string of **IPv4 addresses and/or
+CIDR ranges**. Bare addresses count as `/32`; whitespace is ignored; host bits
+in a CIDR are masked off (`1.2.3.4/24` → `1.2.3.0/24`).
+
+```json
+{ "precluded_ips": "203.0.113.7, 8.8.8.8, 198.51.100.0/24" }
+```
+```sh
+--precluded-ips "203.0.113.7,8.8.8.8,198.51.100.0/24"
+```
+
+Its purpose is to **pre-exclude the VPN server's public IP(s)** — plus any
+other address the operator wants guaranteed direct — before a single TUN route
+is installed. It has **higher priority than the `chnroute` file**: those ranges
+are dropped from the complement regardless of whether the file lists them as
+domestic. So a server IP that falls *outside* the China set is never tunnelled,
+and an amplification loop (the client's own encrypted datagrams being routed
+back into the TUN) cannot form.
+
+Three layers enforce it:
+
+1. the ranges are merged into the deny set **before** the complement is
+   computed, so no covering prefix is ever produced;
+2. bare `/32` entries also go into the router's single-address exclusion set;
+3. `install_prefixes` re-checks every prefix for overlap with a precluded
+   range immediately before the routing syscall and refuses a match.
+
+A typo is a **startup error** listing every bad entry rather than a silent
+skip — an unchecked server address is worse than a refused start. IPv6 is not
+accepted (the chnroute/route machinery in this mode is IPv4-only), and
+`0.0.0.0/0` is rejected because it would leave no tunnel route at all. The
+option is **chnroute-mode only**: in `gfwlist` / `chinadns` / `full` it is
+ignored with a warning, so those modes' behaviour is unchanged.
+
 **Never tunnelled, regardless of geography.** Before inverting, the VPN server
 IP `/32`, the physical source `/24`, the TUN's own `/24`, loopback, RFC1918
 LANs, CGNAT, link-local, multicast and reserved space are carved out. Routing
 any of those into the tun would break local networking or feed the client's own
 encrypted datagrams back into the tunnel (an amplification loop). This is why
 **no `0.0.0.0/0` default route is ever installed** — only concrete prefixes.
-An empty China set is rejected rather than tunnelling the whole internet.
+An empty China set is rejected rather than tunnelling the whole internet, and
+an empty complement (e.g. after over-broad `precluded_ips`) is rejected too.
 
 **Unchanged behaviour.** `gfwlist` and `chinadns` keep their exact existing
 logic: `chnroute` mode is a separate path that never touches the split-DNS

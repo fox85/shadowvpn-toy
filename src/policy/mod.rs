@@ -31,7 +31,7 @@ pub mod intercept;
 pub mod proxy;
 pub mod route;
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -145,8 +145,13 @@ pub struct PolicyConfig {
     /// gfwlist domain file: required in gfwlist mode; an optional force-tunnel
     /// override in chinadns mode.
     pub gfwlist: Option<PathBuf>,
-    /// China route (CIDR) file (one source for chinadns mode).
+    /// China route (CIDR) file (one source for chinadns / chnroute mode).
     pub chnroute: Option<PathBuf>,
+    /// IPv4 CIDR ranges pinned onto the direct path in `chnroute` mode.
+    /// Parsed from the `precluded_ips` config key (comma-separated IPs/CIDRs);
+    /// these take precedence over the chnroute file regardless of whether the
+    /// file lists them as domestic. Empty in every other mode.
+    pub precluded_ips: Vec<(Ipv4Addr, u8)>,
     /// GeoLite2/GeoIP2 country database; when set, chinadns mode builds the
     /// China set from it (takes precedence over `chnroute`).
     pub geoip: Option<PathBuf>,
@@ -471,6 +476,14 @@ async fn spawn_chnroute_only(
     if let IpAddr::V4(v4) = server_ip {
         router = router.exclude(v4);
     }
+    // Bare /32 entries also feed the router's single-address exclusion set,
+    // so the "prefix covers an excluded address" guard in install_prefixes
+    // protects them independently of the complement calculation.
+    for &(base, prefix) in &cfg.precluded_ips {
+        if prefix == 32 {
+            router = router.exclude(base);
+        }
+    }
     let router = Arc::new(router);
     let guard = route::RouteGuard::new(Arc::clone(&router));
 
@@ -488,30 +501,51 @@ async fn spawn_chnroute_only(
         deny.push(host_net(v4));
     }
     deny.push(host_net(tun_ip));
+    // User-declared exclusions win over the chnroute / GeoIP set. They are
+    // carved out of the complement BEFORE any prefix is produced, so even a
+    // range the file classifies as foreign stays on the direct path. This is
+    // where the VPN server IP(s) are pinned up front.
+    deny.extend(cfg.precluded_ips.iter().copied());
+    if !cfg.precluded_ips.is_empty() {
+        log::info!(
+            "chnroute mode: {} precluded_ips range(s) pinned to the direct path (override chnroute)",
+            cfg.precluded_ips.len()
+        );
+    }
 
     let prefixes = china.complement_prefixes(&deny);
     let prefix_count = prefixes.len();
+    anyhow::ensure!(
+        prefix_count > 0,
+        "chnroute mode: no non-China prefixes left to install (check the chnroute file \
+         and precluded_ips — excluding the whole IPv4 space leaves no tunnel route)"
+    );
     log::info!(
         "chnroute mode: installing {} non-China prefixes into {} (DNS subsystem disabled)",
         prefix_count,
         tun_name
     );
     let started = std::time::Instant::now();
-    // Thousands of routing syscalls must not block the async runtime.
+    // Thousands of routing syscalls must not block the async runtime. The
+    // precluded ranges travel with the installer as a final overlap guard.
     let worker = Arc::clone(&router);
-    let installed =
-        match tokio::task::spawn_blocking(move || worker.install_prefixes(&prefixes)).await {
-            Ok(n) => n,
-            Err(e) => {
-                log::warn!("chnroute route installer failed: {e}");
-                0
-            }
-        };
+    let blocked = cfg.precluded_ips.clone();
+    let installed = match tokio::task::spawn_blocking(move || {
+        worker.install_prefixes(&prefixes, &blocked)
+    })
+    .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            log::warn!("chnroute route installer failed: {e}");
+            0
+        }
+    };
     log::info!(
         "chnroute mode: {installed}/{prefix_count} prefixes installed in {:?}",
         started.elapsed()
     );
-    if prefix_count > 0 && installed == 0 {
+    if installed == 0 {
         anyhow::bail!(
             "chnroute mode could not install any tunnel route; check routing permissions \
              (root / CAP_NET_ADMIN on Linux, administrator on Windows)"
