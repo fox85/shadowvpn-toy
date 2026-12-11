@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use shadowvpn::batch::{fan_out, Batcher, BATCH_MAX, BATCH_RECV, BATCH_SPIN};
+use shadowvpn::batch::{fan_out, BATCH_DRAIN_TIMEOUT, BATCH_MAX, BATCH_RECV};
 use shadowvpn::config::{ClientArgs, ClientConfig, TunConfig};
 use shadowvpn::crypto::{decrypt_into, encrypt_into, encrypt_packet, Cipher};
 use shadowvpn::magic::{apply_push, PeerTable};
@@ -618,9 +618,8 @@ async fn tun_to_net(
         let assigned_ok = Arc::clone(&assigned_ok);
         let pool = Arc::new(BufPool::new(MAX_IP_PACKET, workers * 4, workers * 32));
         tasks.spawn(async move {
-        // Adaptive batching: only wait for more packets while batches are
-        // actually filling, so one-at-a-time interactive traffic is not taxed.
-        let mut batcher = Batcher::default();
+        // Non-blocking drain: take everything already queued in one hand-off.
+        // Zero timeout means a lone interactive packet ships with no delay.
         loop {
             // Recycled buffer: the hot path allocates and copies nothing.
             let mut buf = pool.take();
@@ -641,9 +640,9 @@ async fn tun_to_net(
             let mut batch = vec![(slot, buf)];
 
             // Drain whatever else the device already has queued.
-            while batch.len() < BATCH_MAX && batcher.should_wait() {
+            while batch.len() < BATCH_MAX {
                 let mut extra = pool.take();
-                let r = tokio::time::timeout(BATCH_SPIN, tun_reader.recv(extra.as_mut_slice()))
+                let r = tokio::time::timeout(BATCH_DRAIN_TIMEOUT, tun_reader.recv(extra.as_mut_slice()))
                     .await;
                 match r {
                     Ok(Ok(n)) => {
@@ -662,8 +661,6 @@ async fn tun_to_net(
                     Err(_) => break,
                 }
             }
-
-            batcher.record(batch.len());
             for (slot, group) in fan_out(workers, batch)
                 .into_iter()
                 .enumerate()
@@ -842,10 +839,9 @@ async fn net_to_tun(
         // Consecutive transient receive failures (see `is_transient_udp_error`):
         // warn once when a burst starts, then stay quiet until it clears.
         let mut recv_failures: u64 = 0;
-        let mut batcher = Batcher::default();
         loop {
-            // Batch: block for the first frame, then top up without waiting so
-            // a burst moves as one hand-off instead of one wakeup per packet.
+            // Block for the first frame, then drain everything already queued
+            // so a burst moves as one hand-off instead of one wakeup per packet.
             let mut batch: Vec<(usize, Buf)> = Vec::with_capacity(BATCH_MAX);
             let mut buf = pool.take();
             let (n, _peer, shard) = match socket.recv_sharded(buf.as_mut_slice()).await {
@@ -874,9 +870,9 @@ async fn net_to_tun(
             // Top up without blocking. The future is dropped by the end of the
             // `let`, which releases the borrow of `b` — so `b` can be moved
             // into the batch (or returned to the pool) below.
-            while batch.len() < BATCH_MAX && batcher.should_wait() {
+            while batch.len() < BATCH_MAX {
                 let mut b = pool.take();
-                let ready = tokio::time::timeout(BATCH_SPIN, socket.recv_sharded(b.as_mut_slice()))
+                let ready = tokio::time::timeout(BATCH_DRAIN_TIMEOUT, socket.recv_sharded(b.as_mut_slice()))
                     .await;
                 match ready {
                     Ok(Ok((n, _peer, shard))) => {
@@ -890,7 +886,6 @@ async fn net_to_tun(
                     Ok(Err(_)) | Err(_) => break,
                 }
             }
-            batcher.record(batch.len());
             for (slot, group) in fan_out(workers, batch).into_iter().enumerate() {
                 if group.is_empty() {
                     continue;

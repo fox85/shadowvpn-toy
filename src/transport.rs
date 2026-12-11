@@ -68,7 +68,7 @@
 //! * [`Transport::TcpClient`] — a [`TcpClient`] holding `subflows` connections
 //!   to the server, each supervised and reconnected independently.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -82,6 +82,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Mutex, Notify, RwLock};
 
+use crate::bufpool::{Buf, BufPool};
 use crate::net::{bind_tcp_listener, connect_tcp_stream};
 
 /// Number of bytes in the TCP length prefix (a big-endian `u16`).
@@ -191,20 +192,40 @@ pub const TCP_BACKLOG: u32 = 1024;
 /// inbound channel. Bounded so a stalled peer applies backpressure instead of
 /// growing the heap without limit.
 ///
-/// ## Why this must stay small
+/// ## Depth is a burst budget, not a latency budget
 ///
-/// This queue is **latency**, not throughput: a packet enqueued behind `n`
-/// others waits `n x MTU / rate` before it is even written. At the old 1024
-/// that is 1.5 MB — about **122 ms of queueing at 100 Mbit/s**. Latency-
-/// sensitive traffic inside the tunnel (QUIC, VoIP, games, interactive shells)
-/// measures that as RTT inflation and backs off, which reads as sluggishness
-/// even though the link is far from full.
+/// This queue is only *used* when the writer cannot keep up; `tcp_write_loop`
+/// drains up to 64 frames with `try_recv` on every wakeup, so in steady state
+/// the channel is empty and its depth adds no delay. What depth buys is room
+/// for a burst: a video seek produces hundreds of frames at once, and a
+/// 128-frame (~190 KB) queue was only ~15% of the bandwidth-delay product on
+/// a 150 Mbit/s / 66 ms path. It filled instantly, the worker blocked in
+/// `send().await`, the TUN reader backed up, and packets were really dropped —
+/// QUIC answered by collapsing cwnd, which is the "seek drops to 10 Mbit/s
+/// and takes forever to recover" symptom.
 ///
-/// 128 is ~190 KB, i.e. ~15 ms at 100 Mbit/s and ~1.5 ms at 1 Gbit/s — enough
-/// to absorb a scheduling hiccup, small enough not to dominate the RTT. It is
-/// also the signal [`backlog`] feeds to the subflow scheduler, so a shallow
-/// queue is what lets a stalling subflow be avoided *promptly*.
-pub const TCP_CHANNEL_DEPTH: usize = 128;
+/// 512 frames (~700 KB) clears the BDP. The old 1024-frame value that cost
+/// 122 ms of queueing was paired with a **512 KiB** `TCP_NOTSENT_LOWAT`; that
+/// is gone, and the writer's aggressive drain keeps this queue near empty.
+///
+/// It is also the signal [`backlog`] feeds to the subflow scheduler. Spill
+/// thresholds are absolute (a delay budget), not a fraction of this depth —
+/// see [`UNORDERED_SPILL_BACKLOG`].
+pub const TCP_CHANNEL_DEPTH: usize = 512;
+
+/// Depth of the **inbound** channel, measured in batches.
+///
+/// The inbound channel used to be 128 *frames* (~180 KB) — about 15% of the
+/// bandwidth-delay product on a 150 Mbit/s / 66 ms path. A seek produces a
+/// burst that fills it instantly; the reader then blocks in `send().await`,
+/// stops reading the socket, and TCP shrinks its advertised window. Raising
+/// this to 64 batches of up to 32 frames (~2.9 MB) puts the queue above the
+/// BDP so a burst drains without stalling the socket reader.
+pub const TCP_INBOUND_DEPTH: usize = 64;
+
+/// Frames parsed from one socket read before a batch is handed downstream.
+/// Bounded so one large `read(2)` cannot monopolise a reader task.
+const READ_BATCH_FRAMES: usize = 32;
 
 /// Size of a connection's read buffer.
 ///
@@ -274,7 +295,7 @@ type Dialled = (
 async fn dial_retrying(
     server: SocketAddr,
     idx: usize,
-    inbound_tx: &mpsc::Sender<(usize, Vec<u8>)>,
+    inbound_tx: &mpsc::Sender<Vec<(usize, Buf)>>,
     opts: &TcpOptions,
     attempts: &mut u32,
 ) -> Option<Dialled> {
@@ -482,22 +503,28 @@ pub const DEFAULT_ORDERED_ROTATE: u32 = 0;
 /// An ordered flow normally stays put for a whole run even if another subflow is
 /// freer, because moving means reordering. But a subflow that is queueing is
 /// about to add latency to every packet in the run, so past this point moving
-/// is the lesser evil.
-pub const ORDERED_SPILL_BACKLOG: usize = 32;
+/// is the lesser evil. Raised from 32 to 64 alongside the unordered threshold:
+/// with both protocols pinned, a normal burst must not be mistaken for a
+/// stall, or the move itself becomes the reordering source.
+pub const ORDERED_SPILL_BACKLOG: usize = 64;
 
 /// Backlog at which an **unordered** flow abandons its pinned subflow for the
 /// least loaded one.
 ///
 /// Now that UDP flows are pinned, this threshold is the *only* thing that
-/// moves them. It used to be 8, tuned for a scheduler that scattered every
-/// flow anyway; with pinning, a value that low makes a momentary burst bounce
-/// a healthy video flow onto another subflow and manufacture exactly the
-/// reordering we removed. 16 is still low enough to escape a genuine stall
-/// (the old "blackout" case) well before it becomes an RTT-long gap.
+/// moves them. It used to be 8, then 16 — tuned for a scheduler that
+/// scattered every flow anyway. With pinning, a value that low makes a
+/// momentary burst (a video seek) bounce a healthy flow onto another
+/// subflow and manufacture exactly the reordering we removed. At 150 Mbit/s
+/// the writer can legitimately have tens of frames queued, so 16 was being
+/// tripped continuously.
 ///
-/// It stays below [`ORDERED_SPILL_BACKLOG`] because UDP tolerates the move
-/// better than inner TCP does.
-pub const UNORDERED_SPILL_BACKLOG: usize = 16;
+/// 64 frames is ~90 KB, i.e. ~4.7 ms at 150 Mbit/s — a delay budget that is
+/// long enough for a normal burst and short enough to escape a real stall
+/// before it becomes an RTT-long blackout. It equals
+/// [`ORDERED_SPILL_BACKLOG`] now that both protocols are pinned: moving
+/// either one costs reordering.
+pub const UNORDERED_SPILL_BACKLOG: usize = 64;
 
 /// Rotation epoch for subflow selection: `counter / every`.
 ///
@@ -917,38 +944,25 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         self.end > self.start
     }
 
-    /// Copy the next complete frame into `out`.
+    /// Try to take one complete frame from the bytes **already buffered**.
     ///
-    /// `deadline`, when set, bounds **each blocking read**. That is the only
-    /// place a timeout can be applied: this method loops internally until a
-    /// whole frame is assembled, so a caller sitting outside it never gets a
-    /// chance to notice that we are stuck holding a partial frame — which is
-    /// exactly what a probe produces. Timing out the read is what surfaces the
-    /// stall; see [`ReadDeadline`] for how the bound differs before and after
-    /// the peer has authenticated.
-    ///
-    /// Frames larger than `out` are drained and skipped so the stream stays
-    /// synchronised.
-    async fn next_frame(
-        &mut self,
-        out: &mut [u8],
-        deadline: Option<ReadDeadline>,
-    ) -> std::io::Result<NextFrame> {
+    /// Performs no I/O. This is what lets a single `read(2)` yield a whole
+    /// batch of frames: after the blocking read returns, the caller drains
+    /// every frame in the buffer with this method before reading again.
+    /// `None` means "no complete frame left — go back to reading".
+    fn try_frame(&mut self, out: &mut [u8]) -> Option<std::io::Result<NextFrame>> {
         loop {
-            // 1. Do we already hold a whole frame?
             let head = self.header_len();
             if self.end - self.start >= head {
                 let len =
                     u16::from_be_bytes([self.buf[self.start], self.buf[self.start + 1]]) as usize;
-                // Padding length, when padding is enabled. The prefix counts the
-                // payload only, so padding is not included in `len`.
                 let pad_len = if self.padded {
                     self.buf[self.start + TCP_LEN_PREFIX] as usize
                 } else {
                     0
                 };
                 if len > self.plausible {
-                    return Ok(NextFrame::Implausible(len));
+                    return Some(Ok(NextFrame::Implausible(len)));
                 }
                 let total = head + len + pad_len;
                 if self.end - self.start >= total {
@@ -968,10 +982,32 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                         continue;
                     }
                     out[..len].copy_from_slice(&self.buf[body..body + len]);
-                    // Skip the payload *and* its padding.
-                    self.start += total;
-                    return Ok(NextFrame::Frame(len));
+                    self.start += total; // skip the payload *and* its padding
+                    return Some(Ok(NextFrame::Frame(len)));
                 }
+            }
+            return None;
+        }
+    }
+
+    /// Copy the next complete frame into `out`.
+    ///
+    /// `deadline`, when set, bounds **each blocking read**. That is the only
+    /// place a timeout can be applied: this method loops internally until a
+    /// whole frame is assembled, so a caller sitting outside it never gets a
+    /// chance to notice that we are stuck holding a partial frame — which is
+    /// exactly what a probe produces. Timing out the read is what surfaces the
+    /// stall; see [`ReadDeadline`] for how the bound differs before and after
+    /// the peer has authenticated.
+    async fn next_frame(
+        &mut self,
+        out: &mut [u8],
+        deadline: Option<ReadDeadline>,
+    ) -> std::io::Result<NextFrame> {
+        loop {
+            // 1. Everything already in the buffer, no syscall needed.
+            if let Some(res) = self.try_frame(out) {
+                return res;
             }
 
             // 2. Not enough bytes — slide the remainder down and read more.
@@ -1062,22 +1098,45 @@ fn append_frame(out: &mut Vec<u8>, payload: &[u8], pad_max: usize) -> bool {
 /// Generic over what the consumer wants each frame tagged with: the server
 /// needs the peer address alongside the bytes (its hub merges many
 /// connections into one channel and must know where to reply), while the
-/// client has exactly one server and so wants the bytes alone. `tag` is
-/// called once per frame, so it is the only place the two differ.
+/// client has exactly one server and so wants the subflow index. `tag` is
+/// called once per frame and takes ownership of a pooled buffer.
+///
+/// ## Why frames are handed over in batches
+///
+/// One `read(2)` fills the 128 KiB buffer with many frames. Emitting one
+/// channel send per frame costs an atomic op and a possible task wakeup for
+/// **every** frame, and — more importantly — a shallow bounded channel fills
+/// up during a burst. When it fills, this loop blocks in `send().await`, stops
+/// reading the socket, the kernel's receive buffer fills, and TCP starts
+/// advertising a shrinking window. The sender stalls for an RTT, QUIC's probe
+/// timeout fires and its congestion window collapses: a video seek drops from
+/// full rate to a trickle and takes many RTTs to climb back.
+///
+/// So a batch is assembled from every frame already buffered (no extra I/O)
+/// and sent as one item. The channel depth is measured in batches, which puts
+/// it comfortably above the bandwidth-delay product without adding latency to
+/// sparse traffic.
 async fn tcp_read_loop<R, T, F>(
     reader: R,
-    inbound: mpsc::Sender<T>,
+    inbound: mpsc::Sender<Vec<T>>,
     tag: F,
     opts: TcpOptions,
     abort: Arc<ConnAbort>,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
-    F: Fn(Vec<u8>) -> T,
+    F: Fn(Buf) -> T,
 {
     let padded = opts.padding > 0;
     let mut reader = FrameReader::new(reader, opts.plausible, padded);
-    let mut frame = vec![0u8; opts.buf_len];
+    // Each frame gets a recycled buffer; `detach()` is never called, so the
+    // allocation returns to the pool when the consumer drops it. No per-frame
+    // `to_vec()` on the inbound path any more.
+    let pool = Arc::new(BufPool::new(
+        opts.buf_len,
+        READ_BATCH_FRAMES,
+        READ_BATCH_FRAMES * 16,
+    ));
     let signal = abort.signal();
     let validator = opts.validator.clone();
     // Only the first frame is checked; see `Validator`.
@@ -1096,7 +1155,8 @@ where
         // Note the state *before* awaiting: `fut` borrows `reader`, and it is
         // still alive while the select's handler runs.
         let had_partial = reader.has_partial();
-        let fut = reader.next_frame(&mut frame, deadline);
+        let mut first = pool.take();
+        let fut = reader.next_frame(first.as_mut_slice(), deadline);
         let res = tokio::select! {
             _ = signal.notified() => return Ok(()),
             r = fut => r?,
@@ -1129,13 +1189,16 @@ where
         if n == 0 {
             continue;
         }
+        // Declare the valid prefix *before* any `Deref` use: a freshly taken
+        // `Buf` has len 0, so `&first[..n]` would otherwise be out of bounds.
+        first.set_len(n);
 
         // Reject a first frame that is not ShadowVPN traffic. This covers the
         // probe that *does* complete a frame: enough bytes to satisfy its own
         // bogus length prefix, but nothing that authenticates.
         if !authenticated {
             if let Some(ref check) = validator {
-                if !check(&frame[..n]) {
+                if !check(&first[..n]) {
                     warn!("tcp: first frame failed validation, resetting");
                     abort.fire();
                     return Ok(());
@@ -1144,7 +1207,34 @@ where
             authenticated = true;
         }
 
-        if inbound.send(tag(frame[..n].to_vec())).await.is_err() {
+        let mut batch: Vec<T> = Vec::with_capacity(READ_BATCH_FRAMES);
+        batch.push(tag(first));
+
+        // Drain everything the last read already delivered, with no I/O and
+        // no waiting. `b` is returned to the pool on every non-frame branch.
+        while batch.len() < READ_BATCH_FRAMES {
+            let mut b = pool.take();
+            match reader.try_frame(b.as_mut_slice()) {
+                Some(Ok(NextFrame::Frame(m))) => {
+                    b.set_len(m);
+                    batch.push(tag(b));
+                }
+                Some(Ok(NextFrame::Implausible(declared))) => {
+                    warn!(
+                        "tcp: peer declared a {declared}-byte frame in a batch (max plausible {}), resetting",
+                        opts.plausible
+                    );
+                    abort.fire();
+                    return Ok(());
+                }
+                Some(Err(e)) => return Err(e),
+                // Eof / Stalled cannot arise without a read; `None` means the
+                // buffer is drained. Either way, ship what we have.
+                Some(Ok(_)) | None => break,
+            }
+        }
+
+        if inbound.send(batch).await.is_err() {
             return Ok(()); // consumer gone
         }
     }
@@ -1309,9 +1399,26 @@ impl ConnAbort {
 /// One client's parallel subflows arrive as independent connections and stay
 /// independent here; grouping them into one client is the routing table's job
 /// (see `Learned::learn`), which keeps this layer simple.
-pub struct TcpHub {
+pub /// Inbound queues: a batch channel plus the batch currently being drained.
+///
+/// The relay loops still consume one frame at a time (`recv_sharded` copies
+/// into a caller-owned slice), so a partially consumed batch is held here
+/// rather than being pushed back into the channel. Buffers are dropped as
+/// they are consumed, which returns them to the pool.
+struct HubInbound {
+    rx: mpsc::Receiver<Vec<(SocketAddr, Buf)>>,
+    pending: VecDeque<(SocketAddr, Buf)>,
+}
+
+/// Client-side counterpart of [`HubInbound`]; the tag is a subflow index.
+struct ClientInbound {
+    rx: mpsc::Receiver<Vec<(usize, Buf)>>,
+    pending: VecDeque<(usize, Buf)>,
+}
+
+struct TcpHub {
     /// Aggregated inbound frames from every connection.
-    inbound: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
+    inbound: Mutex<HubInbound>,
     /// Per-peer outbound queue handles, replaced as connections come and go.
     outbound: RwLock<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>,
     /// Per-peer teardown handles for [`TcpHub::force_reset`].
@@ -1329,9 +1436,12 @@ impl TcpHub {
     /// fails it resets the connection (see [`Validator`]).
     pub async fn bind(addr: SocketAddr, opts: TcpOptions) -> std::io::Result<Arc<Self>> {
         let listener: TcpListener = bind_tcp_listener(addr, opts.window)?;
-        let (tx, rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
+        let (tx, rx) = mpsc::channel(TCP_INBOUND_DEPTH);
         let hub = Arc::new(Self {
-            inbound: Mutex::new(rx),
+            inbound: Mutex::new(HubInbound {
+                rx,
+                pending: VecDeque::new(),
+            }),
             outbound: RwLock::new(HashMap::new()),
             aborts: RwLock::new(HashMap::new()),
             opts,
@@ -1433,16 +1543,23 @@ impl TcpHub {
         &self,
         buf: &mut [u8],
     ) -> std::io::Result<(usize, SocketAddr, usize)> {
-        let mut inbound = self.inbound.lock().await;
-        let (peer, payload) = inbound.recv().await.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "tcp hub has no live connections",
-            )
-        })?;
-        let n = payload.len().min(buf.len());
-        buf[..n].copy_from_slice(&payload[..n]);
-        Ok((n, peer, shard_of(&peer)))
+        let mut st = self.inbound.lock().await;
+        loop {
+            if let Some((peer, payload)) = st.pending.pop_front() {
+                let n = payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&payload[..n]);
+                return Ok((n, peer, shard_of(&peer)));
+            }
+            match st.rx.recv().await {
+                Some(batch) => st.pending.extend(batch),
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "tcp hub has no live connections",
+                    ))
+                }
+            }
+        }
     }
 
     /// Tear down `peer`'s connection immediately, emitting a TCP RST.
@@ -1557,7 +1674,7 @@ pub struct TcpClient {
     /// subflows spread out. Without the tag a client could only ever use one
     /// worker — all its frames arrive from a single server address, so there
     /// would be nothing to hash on.
-    inbound: Mutex<mpsc::Receiver<(usize, Vec<u8>)>>,
+    inbound: Mutex<ClientInbound>,
     /// Writer handle per subflow; `None` while that subflow is reconnecting.
     outbound: Slots,
     /// Number of parallel connections this client maintains.
@@ -1583,7 +1700,7 @@ impl TcpClient {
         opts: TcpOptions,
     ) -> std::io::Result<Arc<Self>> {
         let subflows = subflows.max(1);
-        let (inbound_tx, inbound_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
+        let (inbound_tx, inbound_rx) = mpsc::channel(TCP_INBOUND_DEPTH);
 
         let mut slots: Vec<Option<mpsc::Sender<Vec<u8>>>> = Vec::with_capacity(subflows);
         let mut readers: Vec<tokio::task::JoinHandle<std::io::Result<()>>> =
@@ -1619,7 +1736,10 @@ impl TcpClient {
         let client = Arc::new(Self {
             server,
             local,
-            inbound: Mutex::new(inbound_rx),
+            inbound: Mutex::new(ClientInbound {
+                rx: inbound_rx,
+                pending: VecDeque::new(),
+            }),
             outbound: Arc::clone(&outbound),
             subflows,
             spins: SpinTable::new(),
@@ -1647,7 +1767,7 @@ impl TcpClient {
     async fn dial(
         server: SocketAddr,
         idx: usize,
-        inbound_tx: &mpsc::Sender<(usize, Vec<u8>)>,
+        inbound_tx: &mpsc::Sender<Vec<(usize, Buf)>>,
         opts: TcpOptions,
     ) -> std::io::Result<(
         mpsc::Sender<Vec<u8>>,
@@ -1702,16 +1822,23 @@ impl TcpClient {
         &self,
         buf: &mut [u8],
     ) -> std::io::Result<(usize, SocketAddr, usize)> {
-        let mut inbound = self.inbound.lock().await;
-        let (idx, payload) = inbound.recv().await.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
-                format!("tcp connection to {} is closed", self.server),
-            )
-        })?;
-        let n = payload.len().min(buf.len());
-        buf[..n].copy_from_slice(&payload[..n]);
-        Ok((n, self.server, idx))
+        let mut st = self.inbound.lock().await;
+        loop {
+            if let Some((idx, payload)) = st.pending.pop_front() {
+                let n = payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&payload[..n]);
+                return Ok((n, self.server, idx));
+            }
+            match st.rx.recv().await {
+                Some(batch) => st.pending.extend(batch),
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        format!("tcp connection to {} is closed", self.server),
+                    ))
+                }
+            }
+        }
     }
 
     /// Queue `wire` on the subflow chosen for `hint`.
@@ -1811,7 +1938,7 @@ async fn supervise_subflow(
     server: SocketAddr,
     idx: usize,
     outbound: Slots,
-    inbound_tx: mpsc::Sender<(usize, Vec<u8>)>,
+    inbound_tx: mpsc::Sender<Vec<(usize, Buf)>>,
     reader: tokio::task::JoinHandle<std::io::Result<()>>,
     opts: TcpOptions,
 ) {

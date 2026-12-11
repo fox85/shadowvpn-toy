@@ -29,56 +29,24 @@ use std::time::Duration;
 /// drained well within a scheduling tick (~32 x 1400 B ≈ 45 KB).
 pub const BATCH_MAX: usize = 32;
 
-/// How long the reader waits for a *further* packet before shipping a partial
-/// batch, **when the path looks busy** (see [`Batcher`]).
+/// How long the reader waits for a further packet before shipping a partial
+/// batch.
 ///
-/// Under sustained load the socket always has another packet ready, so this
-/// never fires and batches fill completely.
-pub const BATCH_SPIN: Duration = Duration::from_micros(50);
-
-/// Decides whether to wait for more packets, from recent history.
+/// **Zero, deliberately.** This is a *non-blocking drain*, not a spin:
+/// `tokio::time::timeout` polls the future first, so a packet that is already
+/// queued is taken immediately, while an empty source returns `Elapsed` on the
+/// very first poll. A burst therefore fills a whole batch at no cost, and a
+/// lone interactive packet (QUIC handshake, ACK, DNS, keystroke) ships with
+/// **no added latency at all**.
 ///
-/// ## Why a plain spin is wrong for latency-sensitive traffic
-///
-/// Waiting unconditionally costs `BATCH_SPIN` on **every** batch — including
-/// the ones that never get a second packet. Sparse, interactive traffic
-/// (QUIC handshakes and ACKs, DNS, SSH keystrokes, game state) mostly sends
-/// one packet at a time, so it pays the full spin and receives nothing for it:
-/// a pure latency tax on exactly the traffic that cares most.
-///
-/// So the wait is made conditional: only keep waiting while batches are
-/// actually filling. A batch of one is evidence the source is not producing a
-/// stream right now, so the next one ships immediately. A batch that filled
-/// means the path is busy, so waiting will pay off.
-///
-/// This self-corrects in both directions — the first packet after an idle gap
-/// costs one spin at most, and a bulk transfer loses nothing because every
-/// batch after the first is full.
-#[derive(Debug, Default)]
-pub struct Batcher {
-    /// Whether recent batches have been filling.
-    busy: bool,
-}
-
-impl Batcher {
-    /// Whether to wait for further packets on this batch.
-    pub fn should_wait(&self) -> bool {
-        self.busy
-    }
-
-    /// Record how large the batch turned out, and update the estimate.
-    pub fn record(&mut self, len: usize) {
-        // One full batch flips to busy; a single packet flips back. The
-        // asymmetry is deliberate: it takes only one idle batch to stop
-        // penalising interactive traffic, and only one full batch to resume
-        // amortising for bulk traffic.
-        if len >= 2 {
-            self.busy = true;
-        } else if len == 1 {
-            self.busy = false;
-        }
-    }
-}
+/// An earlier implementation used 50 µs and gated the drain behind an
+/// adaptive `Batcher` that started in the "idle" state. That was a self-locking
+/// bug: with the gate closed, every batch contained exactly one packet, which
+/// kept the gate closed forever — so batching never actually ran, and a
+/// 50 µs tax was never paid nor earned. Do not reintroduce a conditional gate:
+/// a non-blocking drain needs no heuristic, because trying costs nothing when
+/// there is nothing to read.
+pub const BATCH_DRAIN_TIMEOUT: Duration = Duration::ZERO;
 
 /// Batches a worker takes per wakeup.
 ///
@@ -103,40 +71,28 @@ pub fn fan_out<T>(slots: usize, batch: Vec<(usize, T)>) -> Vec<Vec<T>> {
 mod tests {
     use super::*;
 
-    /// A sparse source (one packet per batch) must stop being charged the spin:
-    /// this is the QUIC-handshake / interactive case.
+    /// The drain must be free for sparse traffic: a zero timeout cannot add a
+    /// scheduling delay to a lone packet.
     #[test]
-    fn batcher_goes_quiet_when_sparse() {
-        let mut b = Batcher::default();
-        assert!(!b.should_wait(), "should not wait before any evidence");
-        b.record(1);
-        assert!(!b.should_wait(), "a lone packet means sparse; do not spin");
-        b.record(1);
-        assert!(!b.should_wait());
+    fn drain_timeout_is_zero() {
+        assert!(BATCH_DRAIN_TIMEOUT.is_zero());
     }
 
-    /// A busy source flips back to waiting, so bulk transfers keep amortising.
     #[test]
-    fn batcher_waits_when_busy() {
-        let mut b = Batcher::default();
-        b.record(BATCH_MAX);
-        assert!(b.should_wait());
-        // Still busy after a merely decent batch.
-        b.record(3);
-        assert!(b.should_wait());
-        // One idle batch is enough to release interactive traffic again.
-        b.record(1);
-        assert!(!b.should_wait());
+    fn fan_out_preserves_order_within_each_slot() {
+        let out = fan_out(3, vec![(0, 'a'), (1, 'b'), (0, 'c'), (4, 'd'), (1, 'e')]);
+        assert_eq!(out[0], vec!['a', 'c']);
+        // slot 4 wraps to 1 with three slots, and keeps its input position
+        assert_eq!(out[1], vec!['b', 'd', 'e']);
+        assert!(out[2].is_empty());
     }
 
-    /// An empty batch (nothing read) must not be treated as evidence either
-    /// way, or a paused stream would flip state spuriously.
     #[test]
-    fn batcher_ignores_empty_batch() {
-        let mut b = Batcher::default();
-        b.record(BATCH_MAX);
-        assert!(b.should_wait());
-        b.record(0);
-        assert!(b.should_wait(), "empty batch must not clear busy");
+    fn fan_out_handles_empty_and_wrapped_slots() {
+        let out: Vec<Vec<u8>> = fan_out(2, vec![]);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].is_empty() && out[1].is_empty());
+        let out = fan_out(2, vec![(7, 1u8)]);
+        assert_eq!(out[1], vec![1]);
     }
 }

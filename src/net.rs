@@ -142,7 +142,16 @@ pub const TCP_CC_NAME: &str = "bbr";
 ///   stalling subflow looks healthy and keeps receiving packets.
 ///
 /// Keep it small and fixed. 16 KiB is ~1.3 ms at 100 Mbit/s.
-pub const TCP_NOTSENT_LOWAT_BYTES: u32 = 16 * 1024;
+/// Unsent-byte threshold at which the socket stops reporting "writable".
+///
+/// 16 KiB killed queueing delay but is **too shallow for a 150 Mbit/s
+/// target**: at 66 ms RTT the bandwidth-delay product is ~1.2 MB, so a 16 KiB
+/// budget is 1.3% of the pipe. The writer gets woken, pushes one small batch,
+/// then waits for ACKs before it may write again — the sender never stays
+/// continuously busy and the outer TCP cwnd starves. 64 KiB (~45 frames,
+/// one writer batch) lets a burst go out in one go while costing only ~3.4 ms
+/// at 150 Mbit/s, nowhere near the 512 KiB value that caused 41-82 ms of LAG.
+pub const TCP_NOTSENT_LOWAT_BYTES: u32 = 64 * 1024;
 
 /// `TCP_CONGESTION` / `TCP_NOTSENT_LOWAT` / `TCP_QUICKACK` option numbers on
 /// Linux.

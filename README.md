@@ -88,9 +88,13 @@ of order, not occasionally.
 Different flows still spread across subflows by their inner 5-tuple hash, so
 `--subflows` keeps its aggregate benefit; only a *single* flow stays put.
 Stall protection is reactive: when the pinned subflow's queue exceeds
-`UNORDERED_SPILL_BACKLOG` (16 frames) or its connection is down, the flow
-moves to the least-loaded live subflow. A real stall is already a loss event,
-so the extra reordering then costs nothing — a healthy flow never pays it.
+`UNORDERED_SPILL_BACKLOG` (64 frames ≈ 4.7 ms at 150 Mbit/s) or its
+connection is down, the flow moves to the least-loaded live subflow. A real
+stall is already a loss event, so the extra reordering then costs nothing — a
+healthy flow never pays it. The threshold must be generous: at high rate a
+normal burst legitimately queues tens of frames, and a threshold of 16 was
+bouncing healthy video flows between subflows continuously, recreating the
+very reordering pinning was meant to remove.
 
 **Why the old behaviour was removed.** Earlier builds rotated an unordered
 flow every 16 packets, then every 4, on the theory that fewer packets would be
@@ -183,6 +187,36 @@ So 500 Mbit/s on a long path needs the window fix above plus multiple
 subflows; on a short path one subflow is plenty. A single inner UDP flow is
 also pinned now (see above), so it has the same `window / RTT` ceiling — but
 many concurrent UDP flows spread by hash and still aggregate across subflows.
+
+### Burst handling and why a seek used to collapse throughput
+
+The relay is pipelined: a reader hands batches to worker tasks over bounded
+channels, and the writer drains its queue into one `write(2)` per wakeup. Two
+properties of those channels matter at 150 Mbit/s and above:
+
+* **Batches, not frames.** The reader drains everything already queued with a
+  zero-timeout (`Duration::ZERO`) non-blocking poll. `tokio::time::timeout`
+  polls the future first, so a queued packet is taken immediately while an
+  empty source returns on the first poll — a burst fills a whole batch at no
+  cost and a lone interactive packet ships with no added latency. An earlier
+  adaptive gate started in the "idle" state and therefore never opened: every
+  batch held exactly one frame, which kept the gate closed forever. Batching
+  had never actually run.
+* **Room for a burst.** Both the inbound channel (64 batches × 32 frames) and
+  the outbound channel (512 frames) now clear the bandwidth-delay product of a
+  long path. When they were 128 frames (~190 KB, ~15% of the BDP), a video seek
+  filled them instantly: the reader blocked in `send().await`, stopped reading
+  the socket, and TCP shrank its advertised window. QUIC saw the resulting RTT
+  spike as a congestion signal, collapsed cwnd, and took many RTTs to recover —
+  the "drops to 10 Mbit/s after a seek" symptom.
+
+`TCP_NOTSENT_LOWAT` is 64 KiB: large enough for one writer batch to go out in
+a single push (16 KiB starved the sender at this rate), small enough to keep
+queueing delay at ~3.4 ms rather than the 41-82 ms of the old 512 KiB value.
+
+This does **not** remove TCP's own head-of-line blocking: a lost outer segment
+still stalls everything behind it. What it removes is every stall and every
+reorder we were manufacturing ourselves.
 
 ## Building with hardware AES
 

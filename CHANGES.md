@@ -2,6 +2,87 @@
 
 基于上游 `madeye/shadowvpn`（UDP PSK 用户态 VPN，shadowsocks AEAD UDP 线格式）改造。
 
+## 本轮：突破 50–80 Mbps 天花板，修复 seek 后暴跌到 10 Mbps
+
+### 两个现象，两条独立的根因
+
+用户实测（链路与带宽无问题）：刚连接即时下载 **50–80 Mbps**，期望 ≥150；
+拖动视频进度条后**暴跌到 10 Mbps 甚至更低**，且恢复很慢。
+
+#### 根因一：批量 I/O 从未生效（起步天花板的直接原因）
+
+`Batcher::default()` 的 `busy = false`，而补货循环的条件是
+`batch.len() < BATCH_MAX && batcher.should_wait()`：
+
+```
+busy=false → 不进补货循环 → batch 永远 1 个包
+→ record(1) → busy 仍 false → 永不打开
+```
+
+**自锁**。四条热路径（server 的 carrier→TUN / TUN→carrier、client 的
+TUN→net / net→TUN）全部每包一次 channel send + 一次 worker 唤醒。
+前两轮「零拷贝」「批量 I/O」的收益因此几乎全部落空，这正是 50–80 Mbps
+稳定天花板、以及当时「收益很少」的原因。
+
+**修正**：删掉 `Batcher`，改为**零超时非阻塞 drain**。
+`BATCH_DRAIN_TIMEOUT = Duration::ZERO`；`tokio::time::timeout` 先 poll
+future，已排队的包立即取走、空源第一次 poll 就返回，因此突发瞬间攒满 32
+包、单包交互式流量零额外延迟（也不再付 50 µs 税）。
+
+#### 根因二：seek 突发打爆浅队列 → 接收窗口收缩 → QUIC cwnd 坍缩
+
+下载方向的入站路径原本是：
+
+```
+一次 read(2) 拿到 128 KiB（约 90 帧）
+  → FrameReader 逐帧 next_frame
+  → 每帧 frame[..n].to_vec()（堆分配）
+  → 每帧 inbound.send().await（一次 channel 原子 + 唤醒）
+  → 通道深度仅 128 帧（~190 KB，150 Mbps/66 ms BDP 的 15%）
+```
+
+seek 产生几百帧突发 → 通道瞬间填满 → 子流 reader 阻塞在 `send().await` →
+**停止读 socket** → 内核 rcvbuf 满 → TCP 通告窗口收缩 → 发送端停摆一个 RTT
+→ QUIC 的 PTO 触发、cwnd 坍缩到最小 → 之后要多个 RTT 慢启动爬回来。
+「暴跌到 10 Mbps 且恢复慢」正是这个波形。服务端出站侧（512 帧→原 128）
+同理会把背压一路传到 TUN reader，产生**真实丢包**。
+
+**修正**：
+
+| 改动 | 说明 |
+| --- | --- |
+| `FrameReader::try_frame()` | 抽出同步解析（纯重构）；一次 `read` 后把缓冲里所有完整帧 drain 出来 |
+| `tcp_read_loop` 批量 hand-off | 通道元素 `T` → `Vec<T>`，一次 read → 一批（最多 32 帧）→ 一次 send |
+| 入站零分配 | 帧缓冲改用 `BufPool`，消费完 drop 归还池；删掉每帧 `to_vec()` |
+| 消费侧 `HubInbound` / `ClientInbound` | 持有当前批的 `VecDeque` 游标，每批只做一次 `rx.recv().await` |
+| `TCP_INBOUND_DEPTH = 64`（批） | 64×32 = 2048 帧 ≈ 2.9 MB，超过 BDP |
+| `TCP_CHANNEL_DEPTH` 128 → **512** | 出站通道同样清空 BDP；writer 的 `try_recv` 常驻 drain，稳态不排队 |
+| spill 阈值 16/32 → **64** | 150 Mbps 下正常突发会合法积压几十帧；16 帧阈值把**已钉住**的 QUIC 流反复弹到别的子流，重新制造上一轮刚消除的乱序 |
+| `TCP_NOTSENT_LOWAT` 16 KiB → **64 KiB** | 16 KiB 只是 66 ms BDP 的 1.3%，写者推一批就等 ACK，外层 cwnd 饥饿；64 KiB ≈ 一个 writer batch，延迟仍仅 ~3.4 ms（远低于旧 512 KiB 的 41–82 ms）|
+
+不同 QUIC 连接仍按内层 5 元组哈希分散到不同子流，`--subflows` 聚合能力不变；
+真 stall 由 64 帧阈值逃生。
+
+### 边界：这一轮**仍然不能**修掉什么
+
+外层仍是 TCP：丢段必重传、其后数据必须等待；seek 时旧 range 的数据已经排在
+管道里，TCP 不能丢弃，新数据要等它排空 —— 这是载波固有的 HOL。本轮消除的是
+**我们自己制造的停顿、乱序和丢包**。路径有真实丢包时视频仍会 stall，结构上
+只有换 UDP 载波才能根治。约每 10 秒一次的短促卡顿仍是 BBRv1 的 `PROBE_RTT`。
+
+### 核对
+
+括号配平全通过；所有 `mpsc::Sender` / `Receiver` 签名、4 处通道构造、
+2 处 `recv_shard`、tag 闭包与 `Buf` 生命周期逐点核对。顺带修了首帧
+`Buf` 的一个顺序问题：`BufPool::take()` 返回 `len=0`，必须 `set_len(n)`
+之后才能用 `&first[..n]` 做 validator 校验，否则越界。
+
+新增 3 个 `batch.rs` 测试（零超时断言、`fan_out` 顺序与空批）；原有
+`transport.rs` 17 个测试中，两个 spill 测试用 `THRESHOLD + 1` 自动适配新值。
+本环境无 Rust 工具链，**未做真实编译验证**。
+
+---
+
 ## 本轮：修复 QUIC / 视频流（UDP-in-TCP）卡顿
 
 ### 症状与归因
