@@ -1462,7 +1462,7 @@ impl TcpHub {
             }),
             outbound: RwLock::new(HashMap::new()),
             aborts: RwLock::new(HashMap::new()),
-            pool: Arc::new(BufPool::new(buf_len, 16, 256)),
+            pool: BufPool::new(buf_len, 16, 256),
             opts,
             spins: SpinTable::new(),
         });
@@ -1788,7 +1788,7 @@ impl TcpClient {
             spins: SpinTable::new(),
             rotate_ordered: opts.rotate_ordered,
             rotate_unordered: opts.rotate_unordered,
-            pool: Arc::new(BufPool::new(opts.buf_len, 16, 256)),
+            pool: BufPool::new(opts.buf_len, 16, 256),
         });
 
         for (idx, reader) in readers.into_iter().enumerate() {
