@@ -274,11 +274,12 @@ pub struct FileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tcp_rotate_every: Option<u32>,
 
-    /// Packets per rotation run for unordered (inner UDP / QUIC / video)
-    /// flows. `0` pins each flow to one subflow (default and strongly
-    /// recommended: scattering a QUIC flow across subflows creates systematic
-    /// reordering, which QUIC reads as loss). Raise it only on paths where
-    /// frequent subflow stalls outweigh the reordering cost.
+    /// Packets per in-order run for unordered (inner UDP / QUIC / video)
+    /// flows. Default 64: one stream walks every subflow, so it aggregates
+    /// all their congestion windows, while each 64-packet run stays on one
+    /// subflow (one shard, one worker, strict order). `0` pins the stream to
+    /// a single subflow — zero reordering but a single-window ceiling.
+    /// Values below 16 reorder continuously and make QUIC collapse its cwnd.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub udp_rotate_every: Option<u32>,
 
@@ -660,9 +661,9 @@ pub struct ServerArgs {
     #[arg(long = "tcp-rotate-every", value_name = "N")]
     pub tcp_rotate_every: Option<u32>,
 
-    /// Packets per rotation run for unordered (QUIC / video / UDP) flows
-    /// (default 0, pinned). Non-zero scatters one flow across subflows and
-    /// causes reordering — leave at 0 for video.
+    /// Packets per in-order run for unordered (QUIC / video / UDP) flows
+    /// (default 64). One stream walks every subflow so their windows add up;
+    /// 0 pins it to one subflow, values below 16 reorder too frequently.
     #[arg(long = "udp-rotate-every", value_name = "N")]
     pub udp_rotate_every: Option<u32>,
 
@@ -786,9 +787,9 @@ pub struct ClientArgs {
     #[arg(long = "tcp-rotate-every", value_name = "N")]
     pub tcp_rotate_every: Option<u32>,
 
-    /// Packets per rotation run for unordered (QUIC / video / UDP) flows
-    /// (default 0, pinned). Non-zero scatters one flow across subflows and
-    /// causes reordering — leave at 0 for video.
+    /// Packets per in-order run for unordered (QUIC / video / UDP) flows
+    /// (default 64). One stream walks every subflow so their windows add up;
+    /// 0 pins it to one subflow, values below 16 reorder too frequently.
     #[arg(long = "udp-rotate-every", value_name = "N")]
     pub udp_rotate_every: Option<u32>,
 
@@ -2071,13 +2072,14 @@ mod tests {
             ..ClientArgs::empty()
         };
         assert_eq!(args.resolve().unwrap().tcp_rotate_every, 0);
-        // QUIC/video must be pinned by default too: scattering a single UDP
-        // flow across subflows is what made video stutter.
-        assert_eq!(args.resolve().unwrap().udp_rotate_every, 0);
+        // QUIC/video aggregates all subflows in long, in-order runs by
+        // default: pinning it to one connection caps a single stream at
+        // `window / RTT` and leaves the other subflows idle.
+        assert_eq!(args.resolve().unwrap().udp_rotate_every, DEFAULT_UNORDERED_ROTATE);
     }
 
     #[test]
-    fn udp_rotate_is_configurable_and_defaults_to_pinned() {
+    fn udp_rotate_is_configurable_and_defaults_to_long_runs() {
         let base = || ClientArgs {
             config: None,
             server: Some("host:1".to_string()),
@@ -2087,7 +2089,7 @@ mod tests {
             peer_ip: Some(Ipv4Addr::new(10, 0, 0, 1)),
             ..ClientArgs::empty()
         };
-        assert_eq!(base().resolve().unwrap().udp_rotate_every, 0);
+        assert_eq!(base().resolve().unwrap().udp_rotate_every, DEFAULT_UNORDERED_ROTATE);
 
         // `resolve()` reads the file itself via --config, so exercise the
         // merge path through a JSON file on disk.
@@ -2103,7 +2105,7 @@ mod tests {
         let mut cli = base();
         cli.config = Some(path.clone());
         cli.udp_rotate_every = Some(0);
-        assert_eq!(cli.resolve().unwrap().udp_rotate_every, 0);
+        assert_eq!(cli.resolve().unwrap().udp_rotate_every, 0, "0 restores pinning");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

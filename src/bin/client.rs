@@ -149,13 +149,30 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
                 cfg.tcp_rotate_every
             );
         }
+        // A single QUIC stream can only reach high rates if it draws on every
+        // subflow's window, so print the effective multiplier rather than make
+        // people infer it from `subflows` + `udp_rotate_every`.
+        info!(
+            "TCP subflows   : {} (aggregate ~{}x one connection's window)",
+            cfg.subflows, cfg.subflows
+        );
         if cfg.udp_rotate_every == 0 {
-            info!("QUIC / video   : PINNED to one subflow (no reordering)");
-        } else {
             warn!(
-                "QUIC / video   : rotate every {} packets — this reorders a single \
-                 UDP flow and can make video stutter (set udp_rotate_every: 0)",
+                "QUIC / video   : PINNED to ONE subflow — single-stream throughput \
+                 is capped at window/RTT and the other {} subflows stay idle. \
+                 Set udp_rotate_every: 64 to aggregate them.",
+                cfg.subflows.saturating_sub(1)
+            );
+        } else if cfg.udp_rotate_every < 16 {
+            warn!(
+                "QUIC / video   : rotate every {} packets — runs this short reorder \
+                 continuously and QUIC reads it as loss. Use 64 (or 0 to pin).",
                 cfg.udp_rotate_every
+            );
+        } else {
+            info!(
+                "QUIC / video   : aggregate {} subflows, {} packets per in-order run",
+                cfg.subflows, cfg.udp_rotate_every
             );
         }
     }
@@ -759,7 +776,7 @@ async fn tun_to_net(
 
             // A transient path error drops this packet (the peers' transport
             // protocols retransmit); anything else is fatal.
-            if let Err(e) = socket.send_hint(&wire, hint).await {
+            if let Err(e) = socket.send_buf_hint(wire, hint).await {
                 if is_transient_udp_error(&e) {
                     send_failures += 1;
                     if send_failures == 1 {

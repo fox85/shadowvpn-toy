@@ -2,6 +2,93 @@
 
 基于上游 `madeye/shadowvpn`（UDP PSK 用户态 VPN，shadowsocks AEAD UDP 线格式）改造。
 
+## 本轮：单流聚合全部子流 + 出站零拷贝（冲刺 200 Mbps）
+
+### 症状
+
+X64 硬件，链路与带宽无问题。首次打开 QUIC 视频流仅 **~60 Mbps**；拖动进度条
+后暴跌到 **~14 Mbps**。期望持续 ≥200 Mbps。
+
+### 根因一（数量级原因）：单条 QUIC 流只用了 1 条 TCP 子流
+
+上一轮为消除乱序把 `DEFAULT_UNORDERED_ROTATE` 设为 **0（严格钉住）**，并
+把 `Learned::lookup` 的 `preferred = peers[flow % n]` 与 `pick_subflow` 的
+`(hash ^ spin) % n`（spin=0）对齐。结果：
+
+```
+一条 QUIC 5 元组 → 恒定 hash → 恒定 1 条子流（上下行都是）
+其余 N-1 条连接只有 keepalive，全程空闲
+单流上限 = 一条 TCP 连接的 window / RTT
+```
+
+**60 Mbps x 4 子流 ≈ 240 Mbps**，与 200 目标精确吻合——这也解释了为什么
+此前「加子流没有叠加收益」。而 pinning 本身只是把乱序换成了单窗口天花板。
+
+**修正**：`DEFAULT_UNORDERED_ROTATE` 0 → **64**（大段轮转）。
+段内 64 帧走同一子流 → 同一 shard → 同一 worker → **严格有序**；段边界才
+换子流，所有 N 条同时在飞，窗口相加。64 x 1400 B ≈ 90 KB ≈ 4.7 ms
+@150 Mbps，是「每 64 包一次批量重排」而不是旧版「每 4 包一次持续重排」；
+QUIC（RFC 9002，packet threshold 3 + time threshold）把前者当正常乱序，
+只把后者当持续丢包。`0` 保留为严格钉住的一键回退，<16 会 warn。
+
+### 根因二：下载方向每包一次堆分配 + 两次 memcpy
+
+出站链路（服务端 TUN→carrier、客户端 TUN→net）仍是
+`mpsc::Sender<Vec<u8>>`，三处调用点都 `wire.to_vec()`：
+
+| 位置 | 旧 | 新 |
+| --- | --- | --- |
+| 出站通道元素 | `Vec<u8>` | **`Buf`**（池化，移动，零分配零拷贝）|
+| `Hub::queue` / `TcpClient::send_hint` | `wire.to_vec()` | `queue_buf` / `send_hint_buf` 直接 `tx.send(Buf)` |
+| 控制面 `&[u8]` | — | `TcpHub` / `TcpClient` 各持一个 `BufPool`，一次池化拷贝 |
+| `tcp_write_loop` | `recv()` + `try_recv()` 逐包 | **`recv_many()` 一次 await 取 64 帧**，一次 `write_all` |
+| `send_all`（keepalive）| 每子流 `to_vec()` | 每子流一个池化 `Buf` |
+
+`encrypt_into` / `wrap_into` 本来就返回 `Buf`，现在它一路移动到
+`append_frame` 才被读取，drop 时归还原池。**下载方向每包从「1 次堆分配 +
+3 次 memcpy」降到「0 次分配 + 1 次必要的帧拼接拷贝」**。
+
+控制消息路径（`send_to_hint` / `send_hint` / `send_all`）签名保持不变，
+只是内部池化，不影响 Assign / keepalive / mesh。
+
+### 其它
+
+- 启动横幅新增 `TCP subflows : N (aggregate ~Nx ...)`，
+  `udp_rotate_every = 0` 时改为 **warn**（明确提示单流被钉在单窗口），
+  `<16` 时 warn（持续乱序），默认 64 打印聚合信息。
+- 修了 `tcp_write_loop` 的 abort 分支：`select!` 里 abort 直接 `return`，
+  不再把已移入 `batch` 的包写出去；`recv_many` cancel-safe，缓冲自动归池。
+
+### 必须确认的边界
+
+**外层仍是 TCP**：丢段必重传、其后数据必须等待；seek 时旧 range 数据已排在
+管道里，TCP 不能丢弃。本轮消除的是「单窗口天花板」和「每包分配」，
+不是 TCP 固有的 HOL。要让 4 倍聚合真正落地，还需：
+
+1. `ss -ti` 确认每条子流都是 **bbr**，`tc qdisc show` 是 **fq**；
+   若仍是 cubic，单连接一个丢包就砍半，聚合也有限。
+2. `subflows >= 4`（启动横幅会打印）。
+3. 两端 `udp_rotate_every` 一致（不一致也能通，只是段节奏不同）。
+4. 若仍出现约每 10 秒的短促下探，那是 BBRv1 `PROBE_RTT`，不是本代码。
+
+若以上都满足而单流仍远低于 200 Mbps，则瓶颈是 **TCP 载波自身的拥塞控制与
+队头阻塞**——这是协议性质，继续调用户态代码无法突破；结构性解法是 UDP
+载波（上游项目本身就是 UDP PSK VPN）。
+
+### 测试
+
+`transport.rs` 净增 1 个测试 `unordered_flow_can_be_pinned_explicitly`
+（`0` 回退仍可用），改写 `unordered_flow_rotates_in_long_in_order_runs`
+（段内 64 包不换子流、跨段访问全部子流、不同流仍按 hash 铺开）与
+`rotation_epoch_defaults`（有序 0 / 无序 64）。`config.rs` 两个测试同步为
+默认 64 并保留 `0` 回退断言。
+
+本环境无 Rust 工具链，**未做真实编译验证**；已完成全量括号配平、
+所有 `mpsc::Sender`/`Receiver` 签名、`choose_tx`/`choose_slot` 的 async
+与 await、`Buf` 生命周期、`send_all` 容量保护逐点核对。
+
+---
+
 ## 本轮：突破 50–80 Mbps 天花板，修复 seek 后暴跌到 10 Mbps
 
 ### 两个现象，两条独立的根因

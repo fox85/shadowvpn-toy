@@ -279,7 +279,7 @@ fn reconnect_policy(opts: &TcpOptions) -> (Duration, u32) {
 
 /// One successful dial: outbound sender, local address, reader task.
 type Dialled = (
-    mpsc::Sender<Vec<u8>>,
+    mpsc::Sender<Buf>,
     Option<SocketAddr>,
     tokio::task::JoinHandle<std::io::Result<()>>,
 );
@@ -392,15 +392,15 @@ fn pick_subflow(backlogs: &[usize], hash: u32, spin: u32, ordered: bool) -> usiz
             .min_by_key(|i| backlogs[*i])
             .unwrap_or(target);
     }
-    // With `rotate_unordered == 0` (the default) `spin` is a constant 0, so
-    // `hash % n` pins one UDP/QUIC flow to one subflow: no reordering, one
-    // shard, one inbound worker, stable RTT. Other flows land elsewhere by
-    // their hash, so all subflows still carry traffic.
+    // With the default 64, `spin` advances once per run: one UDP/QUIC flow
+    // holds a subflow for 64 packets (one shard, one inbound worker, strict
+    // order) and then moves on, so all N subflows carry it and their windows
+    // add up. `rotate_unordered == 0` makes `spin` a constant 0 and pins the
+    // flow to one subflow.
     //
-    // A non-zero `rotate_unordered` restores the old run-based scattering for
-    // paths where a stall on one subflow is common and the receiver can
-    // tolerate the resulting reordering (it is off by default for a reason —
-    // see the module docs above).
+    // A value of 4-16 restores the old high-frequency scattering; that made
+    // video worse (see DEFAULT_UNORDERED_ROTATE), which is why the default
+    // is a long run rather than a short one.
     //
     // "Eligible" means *below a backlog threshold* rather than "exactly the
     // minimum": a subflow that is congested yet still draining slowly would
@@ -420,34 +420,48 @@ fn pick_subflow(backlogs: &[usize], hash: u32, spin: u32, ordered: bool) -> usiz
 
 /// Default rotation period for **unordered** (inner UDP / QUIC / video) flows.
 ///
-/// `0` pins each flow to one subflow. This used to be `16`, then `4` — the
-/// idea being that scattering a flow across subflows limits the damage when
-/// one of them stalls for an RTT. In practice the opposite happened on video:
+/// `64` packets per run. This is the setting that lets a **single** QUIC
+/// stream aggregate every subflow's congestion window: with `N` subflows the
+/// flow walks all of them, so its ceiling is `N x window / RTT` instead of
+/// one connection's. With `subflows = 4` that is the difference between the
+/// observed ~60 Mbit/s plateau and the ~200 Mbit/s target.
 ///
-/// * subflows have independent congestion windows and RTTs, so scattered
-///   packets arrive out of order by design;
-/// * the inbound side dispatches frames to workers **by subflow index**, so
-///   several workers write the same TUN concurrently and the reordering is
-///   systematic, not occasional;
-/// * QUIC's loss detector reads a 3-packet reorder as loss, collapses cwnd,
-///   and takes many RTTs to recover — the visible symptom is a video stream
-///   that keeps stuttering and ratcheting its bitrate down.
+/// ## Why previous values failed
 ///
-/// At 4 packets per run the reordering landed right at QUIC's threshold, so
-/// shrinking the run made it worse, not better. Pinning gives a single shard →
-/// single worker → strict order. Stall protection is retained reactively via
-/// [`UNORDERED_SPILL_BACKLOG`]: only a subflow that is actually queueing (or
-/// dead) causes a move, which is a lesser evil than a blackout.
+/// * `16`, then `4`: the flow changed subflow every few packets. Each
+///   subflow has its own cwnd/RTT/retransmit queue, and the inbound side
+///   dispatches frames to workers **by subflow index**, so several workers
+///   wrote the same TUN concurrently. Reordering was continuous and landed
+///   right on QUIC's 3-packet loss threshold — cwnd collapsed and video
+///   stuttered. Shrinking the run made it *worse*.
+/// * `0` (strict pinning): removes that reordering, and does improve
+///   smoothness — but it also pins the flow to **one** subflow. The other
+///   `N-1` connections stay idle except for keepalives, so the flow is
+///   capped at a single TCP connection's throughput. That is the 60 Mbit/s
+///   plateau and the reason adding subflows changed nothing.
 ///
-/// Raise this only on paths where stalls are frequent and the inner protocol
-/// is genuinely reorder-proof. It is configurable per end as
-/// `udp_rotate_every` / `--udp-rotate-every`.
-pub const DEFAULT_UNORDERED_ROTATE: u32 = 0;
+/// ## Why 64 works
+///
+/// A run of 64 x 1400-byte frames is ~90 KB, i.e. ~4.7 ms at 150 Mbit/s.
+/// All 64 frames go down one subflow, arrive with one shard, and are written
+/// by **one** worker: strictly ordered, no reordering inside the run. Only
+/// the boundary between runs can interleave, and that is a single bulk
+/// reorder per 64 packets rather than one every 4. QUIC's loss detection
+/// (RFC 9002: packet threshold 3 plus a **time** threshold) treats a short
+/// out-of-order run as normal reordering; it is the sustained, high-frequency
+/// kind that it mistakes for loss. All `N` subflows stay in flight, so their
+/// windows add up.
+///
+/// Set `0` to restore strict pinning (zero reordering, single-subflow
+/// ceiling) — useful when `window / RTT` is already far above the target.
+/// Raise it if a specific path shows boundary reordering. Configurable per
+/// end as `udp_rotate_every` / `--udp-rotate-every`.
+pub const DEFAULT_UNORDERED_ROTATE: u32 = 64;
 
 /// Legacy name for the unordered rotation default, kept as a public alias for
-/// downstream code that referenced the old constant. The scheduler no longer
-/// reads it: it uses the per-end configurable `rotate_unordered` value, which
-/// defaults to [`DEFAULT_UNORDERED_ROTATE`].
+/// downstream code that referenced the old constant. The scheduler reads the
+/// per-end configurable `rotate_unordered` value instead, which defaults to
+/// [`DEFAULT_UNORDERED_ROTATE`].
 pub const UDP_ROTATE_EVERY: u32 = DEFAULT_UNORDERED_ROTATE;
 
 /// How many consecutive packets an **ordered** flow (inner TCP) keeps on one
@@ -500,30 +514,29 @@ pub const DEFAULT_ORDERED_ROTATE: u32 = 0;
 /// Backlog (queued frames) at which an ordered flow abandons its current
 /// subflow for the least loaded one.
 ///
-/// An ordered flow normally stays put for a whole run even if another subflow is
-/// freer, because moving means reordering. But a subflow that is queueing is
-/// about to add latency to every packet in the run, so past this point moving
-/// is the lesser evil. Raised from 32 to 64 alongside the unordered threshold:
-/// with both protocols pinned, a normal burst must not be mistaken for a
-/// stall, or the move itself becomes the reordering source.
+/// An ordered flow normally stays put for a whole run even if another subflow
+/// is freer, because moving means reordering. But a subflow that is queueing
+/// is about to add latency to every packet in the run, so past this point
+/// moving is the lesser evil. Raised from 32 to 64 so a normal burst is not
+/// mistaken for a stall: on a saturated link tens of frames are legitimately
+/// queued, and moving a flow to escape that is itself a reordering event.
 pub const ORDERED_SPILL_BACKLOG: usize = 64;
 
-/// Backlog at which an **unordered** flow abandons its pinned subflow for the
-/// least loaded one.
+/// Backlog at which an **unordered** flow skips a backed-up subflow.
 ///
-/// Now that UDP flows are pinned, this threshold is the *only* thing that
-/// moves them. It used to be 8, then 16 — tuned for a scheduler that
-/// scattered every flow anyway. With pinning, a value that low makes a
-/// momentary burst (a video seek) bounce a healthy flow onto another
-/// subflow and manufacture exactly the reordering we removed. At 150 Mbit/s
-/// the writer can legitimately have tens of frames queued, so 16 was being
-/// tripped continuously.
+/// Now that UDP flows rotate in 64-packet runs, a spill means "skip the
+/// subflow whose queue is building" rather than "break a pin". It used to be
+/// 8, then 16 — tuned for a scheduler that scattered every flow anyway. A
+/// value that low makes a momentary burst (a video seek) bounce a healthy
+/// flow onto another subflow and manufacture the very reordering the long
+/// run was chosen to avoid. At 150 Mbit/s the writer can legitimately have
+/// tens of frames queued, so 16 was being tripped continuously.
 ///
 /// 64 frames is ~90 KB, i.e. ~4.7 ms at 150 Mbit/s — a delay budget that is
 /// long enough for a normal burst and short enough to escape a real stall
 /// before it becomes an RTT-long blackout. It equals
-/// [`ORDERED_SPILL_BACKLOG`] now that both protocols are pinned: moving
-/// either one costs reordering.
+/// [`ORDERED_SPILL_BACKLOG`] because moving either protocol costs one
+/// reordering event.
 pub const UNORDERED_SPILL_BACKLOG: usize = 64;
 
 /// Rotation epoch for subflow selection: `counter / every`.
@@ -623,9 +636,10 @@ pub struct TcpOptions {
     /// Packets per rotation run for **ordered** (inner TCP) flows. `0` pins.
     /// See [`DEFAULT_ORDERED_ROTATE`] for when rotation is worth its cost.
     pub rotate_ordered: u32,
-    /// Packets per rotation run for **unordered** (inner UDP / QUIC / video)
-    /// flows. `0` pins, which is the default and the only setting that keeps
-    /// QUIC's loss detector quiet. See [`DEFAULT_UNORDERED_ROTATE`].
+    /// Packets per in-order run for **unordered** (inner UDP / QUIC / video)
+    /// flows. Defaults to [`DEFAULT_UNORDERED_ROTATE`] (64): long enough for
+    /// one worker to deliver a whole run in order, short enough that a single
+    /// stream still draws on every subflow's window. `0` pins to one subflow.
     pub rotate_unordered: u32,
     /// Seconds to wait between reconnect attempts. `0` means
     /// [`DEFAULT_RECONNECT_INTERVAL`].
@@ -757,9 +771,9 @@ pub fn flow_hash(packet: &[u8]) -> u32 {
 /// own lifetime parameter — `Deref` hands out `&'a T` for `&'a Guard`, so `'a`
 /// on the outer reference is what the result inherits.
 fn slot_of<'a>(
-    outbound: &'a tokio::sync::RwLockReadGuard<'_, Vec<Option<mpsc::Sender<Vec<u8>>>>>,
+    outbound: &'a tokio::sync::RwLockReadGuard<'_, Vec<Option<mpsc::Sender<Buf>>>>,
     idx: usize,
-) -> Option<&'a mpsc::Sender<Vec<u8>>> {
+) -> Option<&'a mpsc::Sender<Buf>> {
     outbound.get(idx).and_then(|s| s.as_ref())
 }
 
@@ -769,7 +783,7 @@ fn slot_of<'a>(
 /// space is what is waiting. A subflow that is keeping up sits near zero; one
 /// that is congested — or reconnecting, in which case there is no sender at
 /// all — reads as maximally backed up.
-fn backlog(slot: Option<&mpsc::Sender<Vec<u8>>>) -> usize {
+fn backlog(slot: Option<&mpsc::Sender<Buf>>) -> usize {
     match slot {
         Some(tx) => TCP_CHANNEL_DEPTH.saturating_sub(tx.capacity()),
         // No live connection (reconnecting): `pick_subflow` treats this as
@@ -1248,11 +1262,11 @@ where
 /// burst collapses from N syscalls to one.
 async fn tcp_write_loop(
     mut writer: SharedWrite,
-    mut outbound: mpsc::Receiver<Vec<u8>>,
+    mut outbound: mpsc::Receiver<Buf>,
     abort: Arc<Notify>,
     padding: usize,
 ) {
-    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(WRITE_BATCH_FRAMES);
+    let mut batch: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
     let mut out: Vec<u8> = Vec::with_capacity(READ_BUF_BYTES);
 
     loop {
@@ -1262,23 +1276,23 @@ async fn tcp_write_loop(
         // Ends on force-reset too, so this task drops its `Arc<TcpStream>`
         // promptly and the socket actually closes (which is what sends the
         // RST — see `SharedWrite`).
-        match tokio::select! {
-            _ = abort.notified() => None,
-            v = outbound.recv() => v,
-        } {
-            Some(p) => batch.push(p),
-            None => return, // all senders dropped, or aborted
-        }
-        while batch.len() < WRITE_BATCH_FRAMES {
-            match outbound.try_recv() {
-                Ok(p) => batch.push(p),
-                Err(_) => break,
-            }
+        // One await drains up to WRITE_BATCH_FRAMES frames. `recv_many`
+        // takes the whole batch in a single channel lock acquisition instead
+        // of one per frame; the writer then emits them as one write(2).
+        let got = tokio::select! {
+            // A force-reset must not write another frame. `recv_many` is
+            // cancel-safe; any buffers already moved into `batch` are simply
+            // dropped here, returning them to their pool.
+            _ = abort.notified() => return,
+            n = outbound.recv_many(&mut batch, WRITE_BATCH_FRAMES) => n,
+        };
+        if got == 0 && batch.is_empty() {
+            return; // every sender is gone
         }
 
         let mut dropped = 0usize;
-        for payload in &batch {
-            if !append_frame(&mut out, payload, padding) {
+        for payload in batch.iter() {
+            if !append_frame(&mut out, &payload[..], padding) {
                 dropped += 1;
             }
         }
@@ -1420,13 +1434,16 @@ pub struct TcpHub {
     /// Aggregated inbound frames from every connection.
     inbound: Mutex<HubInbound>,
     /// Per-peer outbound queue handles, replaced as connections come and go.
-    outbound: RwLock<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>,
+    outbound: RwLock<HashMap<SocketAddr, mpsc::Sender<Buf>>>,
     /// Per-peer teardown handles for [`TcpHub::force_reset`].
     aborts: RwLock<HashMap<SocketAddr, Arc<ConnAbort>>>,
     /// Per-connection settings; see [`TcpOptions`].
     opts: TcpOptions,
     /// Per-flow rotation counters; see [`SpinTable`].
     spins: SpinTable,
+    /// Buffers for the rare control path that still hands us `&[u8]`.
+    /// The data path brings its own pooled [`Buf`] and never allocates here.
+    pool: Arc<BufPool>,
 }
 
 impl TcpHub {
@@ -1437,6 +1454,7 @@ impl TcpHub {
     pub async fn bind(addr: SocketAddr, opts: TcpOptions) -> std::io::Result<Arc<Self>> {
         let listener: TcpListener = bind_tcp_listener(addr, opts.window)?;
         let (tx, rx) = mpsc::channel(TCP_INBOUND_DEPTH);
+        let buf_len = opts.buf_len;
         let hub = Arc::new(Self {
             inbound: Mutex::new(HubInbound {
                 rx,
@@ -1444,6 +1462,7 @@ impl TcpHub {
             }),
             outbound: RwLock::new(HashMap::new()),
             aborts: RwLock::new(HashMap::new()),
+            pool: Arc::new(BufPool::new(buf_len, 16, 256)),
             opts,
             spins: SpinTable::new(),
         });
@@ -1583,19 +1602,68 @@ impl TcpHub {
         }
     }
 
-    /// Queue `wire` on the best connection among `peers`, preferring
-    /// `preferred`.
-    ///
-    /// `peers` is every endpoint the destination client is known on — its
-    /// parallel subflows — and `hint` says whether reordering is allowed
-    /// (see [`FlowHint`]). Ordered traffic rotates between them in runs
-    /// ([`TCP_ROTATE_EVERY`]) so a single inner connection can draw on more
-    /// than one subflow's window.
-    /// Unordered traffic also goes to `preferred` while it is healthy, and
-    /// only spills to the least-backed-up alternative once `preferred` starts
-    /// queueing: that keeps a QUIC connection in order in the common case and
-    /// lets it use the other subflows precisely when its own one stalls, which
-    /// is the case that otherwise costs it the whole round trip.
+    /// Pick the outbound sender for one frame, under a single read lock.
+    async fn choose_tx(
+        &self,
+        peers: &[SocketAddr],
+        preferred: SocketAddr,
+        hint: Option<FlowHint>,
+    ) -> Option<mpsc::Sender<Buf>> {
+        let outbound = self.outbound.read().await;
+        // No hint (control traffic) means "don't get clever": use the
+        // preferred endpoint and keep it simple.
+        let chosen = match hint {
+            Some(h) if peers.len() > 1 => {
+                // Same epoch division as the client's `send_hint`; with a
+                // non-zero rotate period one QUIC flow walks every subflow in
+                // long runs, so it draws on N congestion windows at once.
+                let spin = rotation_epoch(
+                    self.spins.next(h.hash),
+                    rotate_every(
+                        self.opts.rotate_ordered,
+                        self.opts.rotate_unordered,
+                        h.ordered,
+                    ),
+                );
+                let backlogs: Vec<usize> =
+                    peers.iter().map(|p| backlog(outbound.get(p))).collect();
+                peers[pick_subflow(&backlogs, h.hash, spin, h.ordered)]
+            }
+            _ => preferred,
+        };
+        outbound.get(&chosen).cloned()
+    }
+
+    /// Queue a **pooled** frame. Nothing is allocated or copied: the `Buf`
+    /// moves through the channel and its allocation returns to its pool when
+    /// the writer drops it.
+    async fn queue_buf(
+        &self,
+        wire: Buf,
+        peers: &[SocketAddr],
+        preferred: SocketAddr,
+        hint: Option<FlowHint>,
+    ) -> std::io::Result<()> {
+        match self.choose_tx(peers, preferred, hint).await {
+            Some(tx) => {
+                if tx.send(wire).await.is_err() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "tcp outbound task is gone",
+                    ));
+                }
+                Ok(())
+            }
+            None => {
+                debug!("tcp: no live connection for {preferred}, dropping packet");
+                Ok(())
+            }
+        }
+    }
+
+    /// Queue `wire` from the control path (keepalive, Assign, route pushes).
+    /// These are rare and small, so one pooled copy is cheaper than threading
+    /// a buffer pool through every control-message producer.
     async fn queue(
         &self,
         wire: &[u8],
@@ -1603,43 +1671,16 @@ impl TcpHub {
         preferred: SocketAddr,
         hint: Option<FlowHint>,
     ) -> std::io::Result<()> {
-        let tx = {
-            let outbound = self.outbound.read().await;
-            // No hint (control traffic) means "don't get clever": use the
-            // preferred endpoint and keep it simple.
-            let chosen = match hint {
-                Some(h) if peers.len() > 1 => {
-                    // Same epoch division as the client's `send_hint`.
-                    let spin = rotation_epoch(
-                        self.spins.next(h.hash),
-                        rotate_every(
-                            self.opts.rotate_ordered,
-                            self.opts.rotate_unordered,
-                            h.ordered,
-                        ),
-                    );
-                    let backlogs: Vec<usize> =
-                        peers.iter().map(|p| backlog(outbound.get(p))).collect();
-                    peers[pick_subflow(&backlogs, h.hash, spin, h.ordered)]
-                }
-                _ => preferred,
-            };
-
-            match outbound.get(&chosen) {
-                Some(tx) => tx.clone(),
-                None => {
-                    debug!("tcp: no live connection for {chosen}, dropping packet");
-                    return Ok(());
-                }
-            }
-        };
-        if tx.send(wire.to_vec()).await.is_err() {
+        let mut buf = self.pool.take();
+        if wire.len() > buf.capacity() {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "tcp outbound task is gone",
+                std::io::ErrorKind::InvalidInput,
+                "control frame exceeds the TCP frame limit",
             ));
         }
-        Ok(())
+        buf.as_mut_slice()[..wire.len()].copy_from_slice(wire);
+        buf.set_len(wire.len());
+        self.queue_buf(buf, peers, preferred, hint).await
     }
 }
 
@@ -1647,7 +1688,7 @@ impl TcpHub {
 ///
 /// Shared with each subflow's supervisor task so it can publish a fresh sender
 /// after a reconnect without the relay loops noticing anything but a brief gap.
-type Slots = Arc<RwLock<Vec<Option<mpsc::Sender<Vec<u8>>>>>>;
+type Slots = Arc<RwLock<Vec<Option<mpsc::Sender<Buf>>>>>;
 
 /// Client-side TCP carrier: `subflows` parallel connections to the server.
 ///
@@ -1686,6 +1727,8 @@ pub struct TcpClient {
     rotate_ordered: u32,
     /// Packets per rotation run for unordered flows; `0` pins (default).
     rotate_unordered: u32,
+    /// Buffers for the rare control path that still hands us `&[u8]`.
+    pool: Arc<BufPool>,
 }
 
 impl TcpClient {
@@ -1702,7 +1745,7 @@ impl TcpClient {
         let subflows = subflows.max(1);
         let (inbound_tx, inbound_rx) = mpsc::channel(TCP_INBOUND_DEPTH);
 
-        let mut slots: Vec<Option<mpsc::Sender<Vec<u8>>>> = Vec::with_capacity(subflows);
+        let mut slots: Vec<Option<mpsc::Sender<Buf>>> = Vec::with_capacity(subflows);
         let mut readers: Vec<tokio::task::JoinHandle<std::io::Result<()>>> =
             Vec::with_capacity(subflows);
         let mut local = None;
@@ -1745,6 +1788,7 @@ impl TcpClient {
             spins: SpinTable::new(),
             rotate_ordered: opts.rotate_ordered,
             rotate_unordered: opts.rotate_unordered,
+            pool: Arc::new(BufPool::new(opts.buf_len, 16, 256)),
         });
 
         for (idx, reader) in readers.into_iter().enumerate() {
@@ -1770,7 +1814,7 @@ impl TcpClient {
         inbound_tx: &mpsc::Sender<Vec<(usize, Buf)>>,
         opts: TcpOptions,
     ) -> std::io::Result<(
-        mpsc::Sender<Vec<u8>>,
+        mpsc::Sender<Buf>,
         Option<SocketAddr>,
         tokio::task::JoinHandle<std::io::Result<()>>,
     )> {
@@ -1841,21 +1885,30 @@ impl TcpClient {
         }
     }
 
-    /// Queue `wire` on the subflow chosen for `hint`.
-    ///
-    /// The caller passes the classification of the *plaintext* IP packet rather
-    /// than letting us hash the ciphertext — the AEAD salt makes every
-    /// ciphertext look unrelated, so hashing it would scatter one inner
-    /// connection across all subflows and reorder it.
-    ///
-    /// Ordered traffic (inner TCP) rotates in runs. Unordered traffic (inner UDP —
-    /// one QUIC connection is one 5-tuple) starts on its pinned subflow and
-    /// spills to the least-backed-up one only when that subflow is queueing.
-    /// Without the spill a QUIC connection would be capped at a single
-    /// subflow's window and would gain nothing from `--subflows`; with it, a
-    /// stall on one subflow is no longer head-of-line blocking for the whole
-    /// connection.
-    async fn send_hint(&self, wire: &[u8], hint: FlowHint) -> std::io::Result<()> {
+    /// Pick the outbound sender for one frame, under a single read lock.
+    async fn choose_slot(&self, hint: FlowHint) -> Option<mpsc::Sender<Buf>> {
+        let n = self.subflows.max(1);
+        // Divide so `spin` only changes every `rotate_every` packets. A
+        // non-zero unordered period walks one QUIC flow through every subflow
+        // in long runs, so it draws on N congestion windows at once; `0`
+        // pins it to one (see DEFAULT_UNORDERED_ROTATE).
+        let spin = rotation_epoch(
+            self.spins.next(hint.hash),
+            rotate_every(
+                self.rotate_ordered,
+                self.rotate_unordered,
+                hint.ordered,
+            ),
+        );
+        let outbound = self.outbound.read().await;
+        let backlogs: Vec<usize> = (0..n).map(|i| backlog(slot_of(&outbound, i))).collect();
+        let idx = pick_subflow(&backlogs, hint.hash, spin, hint.ordered);
+        outbound.get(idx).and_then(|s| s.as_ref()).cloned()
+    }
+
+    /// Queue a **pooled** frame: no allocation, no copy. The `Buf` moves
+    /// through the channel and returns to its pool when the writer is done.
+    async fn send_hint_buf(&self, wire: Buf, hint: FlowHint) -> std::io::Result<()> {
         if wire.len() > MAX_TCP_FRAME {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1866,39 +1919,36 @@ impl TcpClient {
                 ),
             ));
         }
-        let n = self.subflows.max(1);
-        // Divide so `spin` only changes every `rotate_every` packets. Both
-        // protocols default to 0 (pinned); see DEFAULT_UNORDERED_ROTATE for
-        // why scattering a QUIC/video flow is actively harmful.
-        let spin = rotation_epoch(
-            self.spins.next(hint.hash),
-            rotate_every(
-                self.rotate_ordered,
-                self.rotate_unordered,
-                hint.ordered,
-            ),
-        );
-        // One lock acquisition, not two: picking the subflow and taking its
-        // sender both need the same snapshot, and this is per-packet.
-        let tx = {
-            let outbound = self.outbound.read().await;
-            let backlogs: Vec<usize> = (0..n).map(|i| backlog(slot_of(&outbound, i))).collect();
-            let idx = pick_subflow(&backlogs, hint.hash, spin, hint.ordered);
-            match outbound.get(idx).and_then(|s| s.as_ref()) {
-                Some(tx) => tx.clone(),
-                None => {
-                    debug!("tcp: subflow {idx} is reconnecting, dropping packet");
-                    return Ok(());
+        match self.choose_slot(hint).await {
+            Some(tx) => {
+                if tx.send(wire).await.is_err() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "tcp outbound task is gone",
+                    ));
                 }
+                Ok(())
             }
-        };
-        if tx.send(wire.to_vec()).await.is_err() {
+            None => {
+                debug!("tcp: a subflow is reconnecting, dropping packet");
+                Ok(())
+            }
+        }
+    }
+
+    /// Queue `wire` from the control path (keepalive, Assign, DNS replies).
+    /// Rare and small: one pooled copy here keeps the control producers simple.
+    async fn send_hint(&self, wire: &[u8], hint: FlowHint) -> std::io::Result<()> {
+        let mut buf = self.pool.take();
+        if wire.len() > buf.capacity() {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "tcp outbound task is gone",
+                std::io::ErrorKind::InvalidInput,
+                "control frame exceeds the TCP frame limit",
             ));
         }
-        Ok(())
+        buf.as_mut_slice()[..wire.len()].copy_from_slice(wire);
+        buf.set_len(wire.len());
+        self.send_hint_buf(buf, hint).await
     }
 
     /// Fan `wire` out to every live subflow.
@@ -1917,12 +1967,21 @@ impl TcpClient {
                 ),
             ));
         }
-        let senders: Vec<mpsc::Sender<Vec<u8>>> = {
+        let senders: Vec<mpsc::Sender<Buf>> = {
             let outbound = self.outbound.read().await;
             outbound.iter().filter_map(|s| s.as_ref().cloned()).collect()
         };
         for tx in senders {
-            if tx.send(wire.to_vec()).await.is_err() {
+            let mut b = self.pool.take();
+            if wire.len() > b.capacity() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "control frame exceeds the TCP frame limit",
+                ));
+            }
+            b.as_mut_slice()[..wire.len()].copy_from_slice(wire);
+            b.set_len(wire.len());
+            if tx.send(b).await.is_err() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "tcp outbound task is gone",
@@ -2079,6 +2138,38 @@ impl Transport {
         }
     }
 
+    /// Send a **pooled** datagram to one of `peers`. The data-plane hot path:
+    /// no allocation and no copy on either TCP end (the `Buf` is moved all the
+    /// way to `append_frame`), one `Vec` allocation on the UDP carrier.
+    pub async fn send_buf_to_hint(
+        &self,
+        wire: Buf,
+        peers: &[SocketAddr],
+        preferred: SocketAddr,
+        hint: Option<FlowHint>,
+    ) -> std::io::Result<()> {
+        match self {
+            Transport::Udp { socket } => socket.send_to(&wire[..], &preferred).await.map(|_| ()),
+            Transport::TcpServer(hub) => hub.queue_buf(wire, peers, preferred, hint).await,
+            Transport::TcpClient(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a TCP client addresses one server; use send_buf_hint",
+            )),
+        }
+    }
+
+    /// Send a **pooled** datagram on the subflow chosen for `hint`.
+    pub async fn send_buf_hint(&self, wire: Buf, hint: FlowHint) -> std::io::Result<()> {
+        match self {
+            Transport::Udp { socket } => socket.send(&wire[..]).await.map(|_| ()),
+            Transport::TcpClient(client) => client.send_hint_buf(wire, hint).await,
+            Transport::TcpServer(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a TCP server must address a specific peer; use send_buf_to_hint",
+            )),
+        }
+    }
+
     /// Send `wire` on the subflow chosen for the *plaintext* classified by
     /// `hint` (TCP client), or on the connected socket (UDP).
     pub async fn send_hint(&self, wire: &[u8], hint: FlowHint) -> std::io::Result<()> {
@@ -2196,18 +2287,20 @@ mod tests {
         assert_eq!(rotation_epoch(12345, 0), 0);
     }
 
-    /// With the default `0` for both protocols, *neither* rotates: that is
-    /// what keeps QUIC/video and inner TCP free of reordering. A non-zero
-    /// period still works for operators who explicitly ask for rotation.
+    /// Inner TCP stays pinned (it cannot tolerate reordering); QUIC/video
+    /// rotates in long runs so one flow can use every subflow's window.
+    /// `every == 0` still means "never rotate".
     #[test]
-    fn rotation_epoch_defaults_are_pinned() {
-        assert_eq!(DEFAULT_UNORDERED_ROTATE, 0);
+    fn rotation_epoch_defaults() {
         assert_eq!(DEFAULT_ORDERED_ROTATE, 0);
+        assert_eq!(DEFAULT_UNORDERED_ROTATE, 64);
+        assert_eq!(rotation_epoch(0, DEFAULT_ORDERED_ROTATE), 0);
+        assert_eq!(rotation_epoch(10_000, DEFAULT_ORDERED_ROTATE), 0);
+        // A whole 64-packet run shares one epoch.
         assert_eq!(rotation_epoch(0, DEFAULT_UNORDERED_ROTATE), 0);
-        assert_eq!(rotation_epoch(10_000, DEFAULT_UNORDERED_ROTATE), 0);
-        // Explicit rotation is still available.
-        assert_eq!(rotation_epoch(64, 64), 1);
-        assert_eq!(rotation_epoch(128, 64), 2);
+        assert_eq!(rotation_epoch(63, DEFAULT_UNORDERED_ROTATE), 0);
+        assert_eq!(rotation_epoch(64, DEFAULT_UNORDERED_ROTATE), 1);
+        assert_eq!(rotation_epoch(128, DEFAULT_UNORDERED_ROTATE), 2);
     }
 
     /// An ordered flow changes subflow only when its epoch changes: several
@@ -2254,30 +2347,54 @@ mod tests {
         assert_ne!(idx, 2, "fed the stalled subflow");
     }
 
-    /// The core regression test for video stutter: a QUIC flow must stay on
-    /// ONE subflow for its entire life while everything is healthy, no matter
-    /// how many packets it sends. Otherwise the inbound side dispatches its
-    /// frames to several workers by subflow index and they arrive reordered.
+    /// The core test for the throughput target: a QUIC flow must hold ONE
+    /// subflow for a whole 64-packet run (so one worker writes it in order),
+    /// then walk every subflow across runs (so all N windows add up). A
+    /// 4-packet run reordered continuously; a permanently pinned flow used
+    /// only one connection.
     #[test]
-    fn unordered_flow_is_pinned_while_healthy() {
+    fn unordered_flow_rotates_in_long_in_order_runs() {
         let backlogs = [0usize, 0, 0, 0];
         let hash = 0x9e37_79b9;
-        let first = pick_subflow(&backlogs, hash, 0, false);
-        for counter in [0u32, 1, 4, 16, 1000, u32::MAX / 2] {
+        let first = pick_subflow(&backlogs, hash, rotation_epoch(0, DEFAULT_UNORDERED_ROTATE), false);
+        // Every packet inside one run stays on the same subflow.
+        for counter in 0..DEFAULT_UNORDERED_ROTATE {
             let spin = rotation_epoch(counter, DEFAULT_UNORDERED_ROTATE);
-            assert_eq!(spin, 0, "default must never advance the epoch");
+            assert_eq!(spin, 0);
             assert_eq!(
                 pick_subflow(&backlogs, hash, spin, false),
                 first,
-                "flow moved at packet {counter} without a stall"
+                "flow moved at packet {counter} inside a run"
             );
         }
-        // Different flows still spread, so subflows are not wasted.
+        // Across runs it visits every subflow.
         let mut seen = std::collections::HashSet::new();
-        for h in 0..64u32 {
-            seen.insert(pick_subflow(&backlogs, h.wrapping_mul(0x0100_0193), 0, false));
+        for run in 0..8u32 {
+            let spin = rotation_epoch(run * DEFAULT_UNORDERED_ROTATE, DEFAULT_UNORDERED_ROTATE);
+            seen.insert(pick_subflow(&backlogs, hash, spin, false));
         }
-        assert_eq!(seen.len(), backlogs.len(), "flows did not spread by hash");
+        assert_eq!(seen.len(), backlogs.len(), "flow did not aggregate all subflows");
+        // Different flows still spread, so subflows are not wasted.
+        let mut spread = std::collections::HashSet::new();
+        for h in 0..64u32 {
+            spread.insert(pick_subflow(&backlogs, h.wrapping_mul(0x0100_0193), 0, false));
+        }
+        assert_eq!(spread.len(), backlogs.len(), "flows did not spread by hash");
+    }
+
+    /// Strict pinning must still be available for paths where a single
+    /// subflow's `window / RTT` already exceeds the target.
+    #[test]
+    fn unordered_flow_can_be_pinned_explicitly() {
+        let backlogs = [0usize, 0, 0, 0];
+        let hash = 0x9e37_79b9;
+        let first = pick_subflow(&backlogs, hash, 0, false);
+        for counter in [0u32, 1, 64, 1000, u32::MAX / 2] {
+            assert_eq!(
+                pick_subflow(&backlogs, hash, rotation_epoch(counter, 0), false),
+                first
+            );
+        }
     }
 
     /// Operators can still opt into run-based scattering on paths where a

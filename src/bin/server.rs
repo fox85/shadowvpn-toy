@@ -963,7 +963,7 @@ async fn tun_to_udp(
             };
 
             if let Err(err) = socket
-                .send_to_hint(&datagram, &route.peers, route.preferred, Some(hint))
+                .send_buf_to_hint(datagram, &route.peers, route.preferred, Some(hint))
                 .await
             {
                 // A transient send error to one client must not kill the server.
@@ -1322,7 +1322,7 @@ async fn send_ciphered(
         None => datagram,
     };
     if let Err(err) = socket
-        .send_to_hint(&datagram, &route.peers, route.preferred, hint)
+        .send_buf_to_hint(datagram, &route.peers, route.preferred, hint)
         .await
     {
         warn!("failed to send datagram to {peer}: {err}");
@@ -1390,11 +1390,20 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
             );
         }
         if cfg.udp_rotate_every == 0 {
-            info!("  QUIC / video  : PINNED to one subflow (no reordering)");
-        } else {
             warn!(
-                "  QUIC / video  : rotate every {} packets — reorders a single UDP \
-                 flow and can make video stutter",
+                "  QUIC / video  : PINNED to ONE subflow per client — a single \
+                 stream is capped at window/RTT. Set udp_rotate_every: 64."
+            );
+        } else if cfg.udp_rotate_every < 16 {
+            warn!(
+                "  QUIC / video  : rotate every {} packets — runs this short reorder \
+                 continuously; use 64 (or 0 to pin).",
+                cfg.udp_rotate_every
+            );
+        } else {
+            info!(
+                "  QUIC / video  : aggregate all learned subflows, {} packets \
+                 per in-order run",
                 cfg.udp_rotate_every
             );
         }
