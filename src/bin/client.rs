@@ -773,6 +773,9 @@ async fn tun_to_net(
             // flow (QUIC is one 5-tuple) may spill to a freer subflow when its
             // own backs up, an inner TCP stream may not.
             let hint = shadowvpn::transport::classify(&pkt);
+            // `send_buf_hint` takes the `Buf` by value, so capture the length
+            // before it moves for the debug line below.
+            let wire_len = wire.len();
 
             // A transient path error drops this packet (the peers' transport
             // protocols retransmit); anything else is fatal.
@@ -793,8 +796,7 @@ async fn tun_to_net(
                 send_failures = 0;
             }
             debug!(
-                "tun->net: {n} bytes plaintext -> {} bytes on wire",
-                wire.len()
+                "tun->net: {n} bytes plaintext -> {wire_len} bytes on wire"
             );
         }
         }

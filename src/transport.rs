@@ -582,6 +582,7 @@ pub struct SpinTable {
 }
 
 impl SpinTable {
+    /// Create a table with every per-flow counter starting at zero.
     pub fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| AtomicU32::new(0)),
