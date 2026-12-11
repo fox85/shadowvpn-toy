@@ -1389,17 +1389,7 @@ impl ConnAbort {
     }
 }
 
-/// Server-side TCP carrier: many connections, presented as one packet source.
-///
-/// `accept()` spawns a reader and a writer task per connection. Every reader
-/// tags its frames with the connection's peer address and pushes them into one
-/// shared channel, which [`Transport::recv`] drains; [`Transport::send_to`]
-/// looks the peer up in `outbound` and queues the bytes for its writer task.
-///
-/// One client's parallel subflows arrive as independent connections and stay
-/// independent here; grouping them into one client is the routing table's job
-/// (see `Learned::learn`), which keeps this layer simple.
-pub /// Inbound queues: a batch channel plus the batch currently being drained.
+/// Inbound queues: a batch channel plus the batch currently being drained.
 ///
 /// The relay loops still consume one frame at a time (`recv_sharded` copies
 /// into a caller-owned slice), so a partially consumed batch is held here
@@ -1416,7 +1406,17 @@ struct ClientInbound {
     pending: VecDeque<(usize, Buf)>,
 }
 
-struct TcpHub {
+/// Server-side TCP carrier: many connections, presented as one packet source.
+///
+/// `accept()` spawns a reader and a writer task per connection. Every reader
+/// tags its frames with the connection's peer address and pushes them into one
+/// shared channel, which [`Transport::recv`] drains; [`Transport::send_to`]
+/// looks the peer up in `outbound` and queues the bytes for its writer task.
+///
+/// One client's parallel subflows arrive as independent connections and stay
+/// independent here; grouping them into one client is the routing table's job
+/// (see `Learned::learn`), which keeps this layer simple.
+pub struct TcpHub {
     /// Aggregated inbound frames from every connection.
     inbound: Mutex<HubInbound>,
     /// Per-peer outbound queue handles, replaced as connections come and go.
