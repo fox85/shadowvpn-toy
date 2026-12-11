@@ -208,9 +208,11 @@ pub const TCP_BACKLOG: u32 = 1024;
 /// 122 ms of queueing was paired with a **512 KiB** `TCP_NOTSENT_LOWAT`; that
 /// is gone, and the writer's aggressive drain keeps this queue near empty.
 ///
-/// It is also the signal [`backlog`] feeds to the subflow scheduler. Spill
-/// thresholds are absolute (a delay budget), not a fraction of this depth —
-/// see [`UNORDERED_SPILL_BACKLOG`].
+/// It is also the signal [`backlog`] feeds to the subflow scheduler. The
+/// spill thresholds are deliberately a large fraction of this depth: a
+/// healthy writer at high rate legitimately queues hundreds of frames here,
+/// so a low threshold would misread normal operation as a stall — see
+/// [`UNORDERED_SPILL_BACKLOG`].
 pub const TCP_CHANNEL_DEPTH: usize = 512;
 
 /// Depth of the **inbound** channel, measured in batches.
@@ -405,9 +407,10 @@ fn pick_subflow(backlogs: &[usize], hash: u32, spin: u32, ordered: bool) -> usiz
     // "Eligible" means *below a backlog threshold* rather than "exactly the
     // minimum": a subflow that is congested yet still draining slowly would
     // otherwise stay tied-for-least and keep receiving packets that all arrive
-    // late. The threshold is deliberately higher than the old value now that
-    // flows are pinned — a brief burst must not bounce a healthy video flow
-    // onto another subflow and manufacture a reorder.
+    // late. The threshold is close to the channel depth (see
+    // UNORDERED_SPILL_BACKLOG) because queue depth here is a local signal,
+    // not evidence of a path failure. The caller caches this decision for a
+    // whole epoch, so the fallback below runs at most once per 64 packets.
     let target = ((hash ^ spin) % n as u32) as usize;
     if backlogs[target] != DEAD && backlogs[target] <= UNORDERED_SPILL_BACKLOG {
         return target;
@@ -515,29 +518,31 @@ pub const DEFAULT_ORDERED_ROTATE: u32 = 0;
 /// subflow for the least loaded one.
 ///
 /// An ordered flow normally stays put for a whole run even if another subflow
-/// is freer, because moving means reordering. But a subflow that is queueing
-/// is about to add latency to every packet in the run, so past this point
-/// moving is the lesser evil. Raised from 32 to 64 so a normal burst is not
-/// mistaken for a stall: on a saturated link tens of frames are legitimately
-/// queued, and moving a flow to escape that is itself a reordering event.
-pub const ORDERED_SPILL_BACKLOG: usize = 64;
+/// is freer, because moving means reordering. Only a subflow that is nearly
+/// saturated justifies the move.
+///
+/// **Why this is close to the channel depth, not a small number.** These are
+/// frames sitting in *our own* outbound channel, not bytes in flight on the
+/// network. At high throughput a healthy writer routinely has tens or a
+/// couple of hundred frames queued. An earlier value of 32/64 (on a 512-deep
+/// channel) was therefore tripped on almost every packet, making
+/// `pick_subflow` re-run `min_by_key` per packet and scatter one QUIC flow
+/// across subflows continuously — the exact "speed collapses and never comes
+/// back" symptom. With epoch-level binding the damage is contained, but a
+/// realistic threshold also keeps the normal rotation pattern intact.
+pub const ORDERED_SPILL_BACKLOG: usize = 384;
 
 /// Backlog at which an **unordered** flow skips a backed-up subflow.
 ///
-/// Now that UDP flows rotate in 64-packet runs, a spill means "skip the
-/// subflow whose queue is building" rather than "break a pin". It used to be
-/// 8, then 16 — tuned for a scheduler that scattered every flow anyway. A
-/// value that low makes a momentary burst (a video seek) bounce a healthy
-/// flow onto another subflow and manufacture the very reordering the long
-/// run was chosen to avoid. At 150 Mbit/s the writer can legitimately have
-/// tens of frames queued, so 16 was being tripped continuously.
+/// Same reasoning as [`ORDERED_SPILL_BACKLOG`]: queue depth is a local,
+/// instantaneous signal, not evidence of a path failure. Only treat a nearly
+/// full channel as a stall. The real fault signal is a dead connection
+/// (`usize::MAX`), which is handled separately.
 ///
-/// 64 frames is ~90 KB, i.e. ~4.7 ms at 150 Mbit/s — a delay budget that is
-/// long enough for a normal burst and short enough to escape a real stall
-/// before it becomes an RTT-long blackout. It equals
-/// [`ORDERED_SPILL_BACKLOG`] because moving either protocol costs one
-/// reordering event.
-pub const UNORDERED_SPILL_BACKLOG: usize = 64;
+/// 384 of 512 frames is ~75% full — a real stall about to add an RTT of
+/// latency, not a normal burst. Combined with one decision per epoch, a
+/// momentary flap can no longer move a flow mid-run.
+pub const UNORDERED_SPILL_BACKLOG: usize = 384;
 
 /// Rotation epoch for subflow selection: `counter / every`.
 ///
@@ -577,8 +582,21 @@ const SPIN_SLOTS: usize = 64;
 /// Indexed by `flow_hash % SPIN_SLOTS` so a flow advances its own counter. Two
 /// flows sharing a slot merely rotate somewhat faster than configured, which is
 /// harmless.
+///
+/// The table also caches the **chosen subflow for the current rotation epoch**.
+/// This is essential: `pick_subflow` consults each subflow's instantaneous
+/// queue depth, and at high rates that depth fluctuates above and below the
+/// spill threshold on every single packet. Recomputing the choice per packet
+/// made one QUIC flow hop between subflows continuously, which QUIC reads as
+/// sustained loss — its congestion window collapsed and never recovered until
+/// the browser destroyed the connection (close the tab). One decision per
+/// epoch, reused for every packet in the run, removes that hysteresis.
 pub struct SpinTable {
     slots: [AtomicU32; SPIN_SLOTS],
+    /// Epoch for which `binds[i]` is valid.
+    epochs: [AtomicU32; SPIN_SLOTS],
+    /// Bound subflow index + 1; `0` means "not decided for this epoch yet".
+    binds: [AtomicU32; SPIN_SLOTS],
 }
 
 impl SpinTable {
@@ -586,6 +604,8 @@ impl SpinTable {
     pub fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| AtomicU32::new(0)),
+            epochs: std::array::from_fn(|_| AtomicU32::new(0)),
+            binds: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
 
@@ -593,6 +613,51 @@ impl SpinTable {
     pub fn next(&self, flow_hash: u32) -> u32 {
         let i = (flow_hash % SPIN_SLOTS as u32) as usize;
         self.slots[i].fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+
+    /// Return the subflow chosen for `epoch`, computing it **at most once per
+    /// epoch** even when many packets race on the same slot.
+    ///
+    /// `compute` is only called when no decision exists yet; concurrent first
+    /// packets may all run it, but a single `compare_exchange` winner fixes
+    /// the result and every other packet reads that same value.
+    pub fn binding_or_compute(
+        &self,
+        flow_hash: u32,
+        epoch: u32,
+        compute: impl FnOnce() -> usize,
+    ) -> usize {
+        let i = (flow_hash % SPIN_SLOTS as u32) as usize;
+        if self.epochs[i].load(Ordering::Relaxed) != epoch {
+            self.epochs[i].store(epoch, Ordering::Relaxed);
+            self.binds[i].store(0, Ordering::Relaxed);
+        }
+        let bound = self.binds[i].load(Ordering::Relaxed);
+        if bound != 0 {
+            return (bound - 1) as usize;
+        }
+        let idx = compute();
+        let encoded = (idx + 1) as u32;
+        match self.binds[i].compare_exchange(
+            0,
+            encoded,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => idx,
+            // Another packet in the same epoch won the race: use its choice.
+            Err(existing) => (existing.saturating_sub(1)) as usize,
+        }
+    }
+
+    /// Force a new subflow for the rest of `epoch`. Used only when a bound
+    /// subflow dies mid-run (reconnect/reset): that is already a loss event,
+    /// and re-deciding once keeps the remaining packets in order instead of
+    /// flapping per packet while the replacement comes up.
+    pub fn rebind(&self, flow_hash: u32, epoch: u32, idx: usize) {
+        let i = (flow_hash % SPIN_SLOTS as u32) as usize;
+        self.epochs[i].store(epoch, Ordering::Relaxed);
+        self.binds[i].store((idx + 1) as u32, Ordering::Relaxed);
     }
 }
 
@@ -791,6 +856,20 @@ fn backlog(slot: Option<&mpsc::Sender<Buf>>) -> usize {
         // "dead" and avoids it.
         None => usize::MAX,
     }
+}
+
+/// Keep only endpoints that still have a live writer task.
+///
+/// The server's learning table remembers every endpoint a client has ever
+/// used, including ones from before a reconnect. Measuring `backlogs` over
+/// that historical list makes `n` drift, which changes `flow % n` and can
+/// send a packet into a dead slot. `TcpHub::outbound` is the authority on
+/// what is actually alive right now.
+fn live_peers<F>(peers: &[SocketAddr], is_live: F) -> Vec<SocketAddr>
+where
+    F: Fn(&SocketAddr) -> bool,
+{
+    peers.iter().filter(|p| is_live(*p)).copied().collect()
 }
 
 /// How long [`FrameReader::next_frame`] may block on a read.
@@ -1611,28 +1690,49 @@ impl TcpHub {
         hint: Option<FlowHint>,
     ) -> Option<mpsc::Sender<Buf>> {
         let outbound = self.outbound.read().await;
-        // No hint (control traffic) means "don't get clever": use the
-        // preferred endpoint and keep it simple.
-        let chosen = match hint {
-            Some(h) if peers.len() > 1 => {
-                // Same epoch division as the client's `send_hint`; with a
-                // non-zero rotate period one QUIC flow walks every subflow in
-                // long runs, so it draws on N congestion windows at once.
-                let spin = rotation_epoch(
-                    self.spins.next(h.hash),
-                    rotate_every(
-                        self.opts.rotate_ordered,
-                        self.opts.rotate_unordered,
-                        h.ordered,
-                    ),
-                );
-                let backlogs: Vec<usize> =
-                    peers.iter().map(|p| backlog(outbound.get(p))).collect();
-                peers[pick_subflow(&backlogs, h.hash, spin, h.ordered)]
-            }
-            _ => preferred,
+        let live = live_peers(peers, |p| outbound.contains_key(p));
+
+        let Some(h) = hint else {
+            // Control traffic: use `preferred`, or any live endpoint if the
+            // connection it was learned on has since gone away.
+            let target = if outbound.contains_key(&preferred) {
+                Some(&preferred)
+            } else {
+                live.first()
+            };
+            return target.and_then(|p| outbound.get(p)).cloned();
         };
-        outbound.get(&chosen).cloned()
+        if live.is_empty() {
+            return outbound.get(&preferred).cloned();
+        }
+
+        let every = rotate_every(
+            self.opts.rotate_ordered,
+            self.opts.rotate_unordered,
+            h.ordered,
+        );
+        let run = rotation_epoch(self.spins.next(h.hash), every);
+        // `run` is the clean rotation epoch used by `pick_subflow`. The cache
+        // key additionally folds in the size of the live set: on a reconnect
+        // it changes, forcing one fresh decision instead of a cached index
+        // silently pointing at a *different* peer after the list shrinks.
+        let cache_key = run ^ (live.len() as u32).wrapping_mul(0x9e37_79b9);
+        let mut idx = self.spins.binding_or_compute(h.hash, cache_key, || {
+            let backlogs: Vec<usize> =
+                live.iter().map(|p| backlog(outbound.get(p))).collect();
+            pick_subflow(&backlogs, h.hash, run, h.ordered)
+        });
+        if idx >= live.len() {
+            let fresh = pick_subflow(
+                &live.iter().map(|p| backlog(outbound.get(p))).collect::<Vec<_>>(),
+                h.hash,
+                run,
+                h.ordered,
+            );
+            self.spins.rebind(h.hash, cache_key, fresh);
+            idx = fresh;
+        }
+        live.get(idx).and_then(|p| outbound.get(p)).cloned()
     }
 
     /// Queue a **pooled** frame. Nothing is allocated or copied: the `Buf`
@@ -1889,22 +1989,31 @@ impl TcpClient {
     /// Pick the outbound sender for one frame, under a single read lock.
     async fn choose_slot(&self, hint: FlowHint) -> Option<mpsc::Sender<Buf>> {
         let n = self.subflows.max(1);
-        // Divide so `spin` only changes every `rotate_every` packets. A
-        // non-zero unordered period walks one QUIC flow through every subflow
-        // in long runs, so it draws on N congestion windows at once; `0`
-        // pins it to one (see DEFAULT_UNORDERED_ROTATE).
-        let spin = rotation_epoch(
-            self.spins.next(hint.hash),
-            rotate_every(
-                self.rotate_ordered,
-                self.rotate_unordered,
-                hint.ordered,
-            ),
+        let every = rotate_every(
+            self.rotate_ordered,
+            self.rotate_unordered,
+            hint.ordered,
         );
+        let epoch = rotation_epoch(self.spins.next(hint.hash), every);
         let outbound = self.outbound.read().await;
-        let backlogs: Vec<usize> = (0..n).map(|i| backlog(slot_of(&outbound, i))).collect();
-        let idx = pick_subflow(&backlogs, hint.hash, spin, hint.ordered);
-        outbound.get(idx).and_then(|s| s.as_ref()).cloned()
+        // One decision per epoch, then every packet in the run reuses it.
+        // See [`SpinTable`] for why per-packet recomputation is catastrophic
+        // for a single QUIC connection.
+        let mut idx = self.spins.binding_or_compute(hint.hash, epoch, || {
+            let backlogs: Vec<usize> = (0..n)
+                .map(|i| backlog(slot_of(&outbound, i)))
+                .collect();
+            pick_subflow(&backlogs, hint.hash, epoch, hint.ordered)
+        });
+        if idx >= n || slot_of(&outbound, idx).is_none() {
+            let backlogs: Vec<usize> = (0..n)
+                .map(|i| backlog(slot_of(&outbound, i)))
+                .collect();
+            let fresh = pick_subflow(&backlogs, hint.hash, epoch, hint.ordered);
+            self.spins.rebind(hint.hash, epoch, fresh);
+            idx = fresh;
+        }
+        outbound.get(idx).and_then(|x| x.as_ref()).cloned()
     }
 
     /// Queue a **pooled** frame: no allocation, no copy. The `Buf` moves
@@ -2336,6 +2445,96 @@ mod tests {
         // A different flow starts from zero, unaffected by the first one.
         assert_eq!(t.next(0xbbbb), 1);
         assert_eq!(t.next(0xbbbb), 2);
+    }
+
+    /// One decision per rotation epoch, no matter how many packets ask.
+    #[test]
+    fn spin_table_binding_is_decided_once_per_epoch() {
+        use std::cell::Cell;
+        let t = SpinTable::new();
+        let calls = Cell::new(0usize);
+        let epoch = rotation_epoch(0, DEFAULT_UNORDERED_ROTATE);
+
+        for _ in 0..64 {
+            let idx = t.binding_or_compute(0x1234, epoch, || {
+                calls.set(calls.get() + 1);
+                2
+            });
+            assert_eq!(idx, 2, "binding changed inside one epoch");
+        }
+        assert_eq!(calls.get(), 1, "recomputed the choice per packet");
+
+        // A new epoch re-decides once, then holds again.
+        let next_epoch = epoch.wrapping_add(1);
+        for _ in 0..64 {
+            assert_eq!(t.binding_or_compute(0x1234, next_epoch, || {
+                calls.set(calls.get() + 1);
+                1
+            }), 1);
+        }
+        assert_eq!(calls.get(), 2);
+    }
+
+    /// Core regression for the "collapse to ~20 Mbit/s until the tab is
+    /// closed" symptom. Queue depth flaps above/below the spill threshold on
+    /// every packet at high rate; if that drives the choice per packet, one
+    /// QUIC flow hops between subflows continuously, which its loss detector
+    /// reads as sustained loss. With epoch binding the whole run is one
+    /// subflow, so the flow is strictly ordered and cwnd can recover.
+    #[test]
+    fn binding_survives_backlog_flapping_within_a_run() {
+        let t = SpinTable::new();
+        let hash = 0x9e37_79b9;
+        let epoch = rotation_epoch(0, DEFAULT_UNORDERED_ROTATE);
+        let mut chosen = Vec::new();
+        for pkt in 0..DEFAULT_UNORDERED_ROTATE {
+            // Alternate between "target congested" and "another one is", so
+            // a per-packet `min_by_key` would return a different index each
+            // time.
+            let backlogs: Vec<usize> = if pkt % 2 == 0 {
+                vec![UNORDERED_SPILL_BACKLOG + 1, 0, 3, 0]
+            } else {
+                vec![0, UNORDERED_SPILL_BACKLOG + 1, 1, 0]
+            };
+            chosen.push(t.binding_or_compute(hash, epoch, || {
+                pick_subflow(&backlogs, hash, epoch, false)
+            }));
+        }
+        assert!(
+            chosen.windows(2).all(|w| w[0] == w[1]),
+            "flow hopped between subflows inside one run: {chosen:?}"
+        );
+    }
+
+    /// A dead subflow forces exactly one re-decision, and the replacement is
+    /// held for the rest of the epoch instead of flapping while it reconnects.
+    #[test]
+    fn rebind_holds_after_a_subflow_dies() {
+        let t = SpinTable::new();
+        let hash = 7;
+        let epoch = 3;
+        assert_eq!(t.binding_or_compute(hash, epoch, || 2), 2);
+        t.rebind(hash, epoch, 0);
+        for _ in 0..32 {
+            assert_eq!(t.binding_or_compute(hash, epoch, || 3), 0);
+        }
+        // New epoch starts fresh.
+        assert_eq!(t.binding_or_compute(hash, 4, || 1), 1);
+    }
+
+    /// The server's learned peer list is historical; only endpoints with a
+    /// live writer may participate, or `flow % n` drifts and packets land in
+    /// dead slots.
+    #[test]
+    fn live_peers_drops_dead_endpoints() {
+        let a: SocketAddr = "203.0.113.1:1".parse().unwrap();
+        let b: SocketAddr = "203.0.113.2:2".parse().unwrap();
+        let c: SocketAddr = "203.0.113.3:3".parse().unwrap();
+        let peers = vec![a, b, c];
+        let alive = [a, c];
+        let live = live_peers(&peers, |p| alive.contains(p));
+        assert_eq!(live, vec![a, c]);
+        assert!(live_peers(&peers, |_| false).is_empty());
     }
 
     /// An unordered flow (QUIC / video) abandons a *stalled* subflow rather

@@ -98,11 +98,29 @@ one every four packets, which QUIC's RFC 9002 loss detection (packet threshold
 3 **plus a time threshold**) treats as ordinary reordering.
 
 Different flows still spread across subflows by their inner 5-tuple hash, so
-`--subflows` keeps its aggregate benefit. Stall protection is reactive: when
-the current subflow's queue exceeds `UNORDERED_SPILL_BACKLOG` (64 frames) or
-its connection is down, the flow skips to the least-loaded live subflow. A
-real stall is already a loss event, so the extra reordering then costs
-nothing.
+`--subflows` keeps its aggregate benefit.
+
+**One decision per run.** The scheduler caches the chosen subflow for the
+whole rotation epoch (64 packets) and reuses it for every packet; only a dead
+connection forces a single re-decision. It does **not** re-run
+`min_by_key(backlogs)` per packet. This matters more than it sounds: queue
+depth in our own outbound channel fluctuates around the spill threshold on
+every packet at high rate. Recomputing per packet made one QUIC flow hop
+between subflows continuously — QUIC's loss detector read that as sustained
+loss, cwnd collapsed, and it never climbed back because the reordering never
+stopped. The visible symptom was: after one network wobble the stream sat at
+~20 Mbit/s; playing another video in the same tab did not help (a tab reuses
+one QUIC connection, i.e. the same inner 5-tuple and the same flow hash), but
+closing and reopening the tab did (new connection, new source port, new hash).
+
+Stall protection is therefore deliberately coarse: the backlog threshold is
+`384` of the `512`-frame channel (~75% full), i.e. a genuine near-saturation,
+not a normal burst; and the server filters its learned peer list down to
+endpoints with a live writer before choosing, so a reconnect cannot leave
+packets aimed at a dead connection.
+
+`udp_rotate_every: 0` restores strict pinning — useful only when a single
+subflow's `window / RTT` already exceeds the target. Values below 16 are
 
 `udp_rotate_every: 0` restores strict pinning — useful only when a single
 subflow's `window / RTT` already exceeds the target. Values below 16 are

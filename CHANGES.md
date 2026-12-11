@@ -2,6 +2,92 @@
 
 基于上游 `madeye/shadowvpn`（UDP PSK 用户态 VPN，shadowsocks AEAD UDP 线格式）改造。
 
+## 本轮：修复「抖动后永久锁死在 20 Mbps，只有关标签页才恢复」
+
+### 症状
+
+某条 QUIC 视频流因网络抖动跌到接近 0 后，**同标签页内改播其它视频仍只有
+~20 Mbps**；必须**关闭标签页、重新打开、重新加载**才恢复到 100 Mbps 以上。
+X64 硬件，链路与带宽正常。
+
+### 关键线索：为什么「换视频」无效而「换标签页」有效
+
+HTTP/3 对同一 origin 在**一个标签页内复用一条 QUIC connection**，换视频只是
+在这条 connection 上开新的 stream。QUIC 的 cwnd / loss detection / RTT 估计
+全是 **connection 级**，不是 stream 级；内层 5 元组（源端口）不变，我们隧道
+里的 `flow_hash` 也就不变。关标签页会销毁 connection，重开时浏览器用**新
+UDP 源端口** → 新 5 元组 → 新 hash → 绕开被污染的路径，所以能恢复。
+
+也就是说：**被污染的状态是按内层 flow 绑定的，而且不会自愈。**
+
+### 根因一（决定性）：spill 是逐包、无记忆的决策
+
+`choose_tx` / `choose_slot` 每包都调用 `pick_subflow`，而无序分支在
+`backlogs[target] > UNORDERED_SPILL_BACKLOG` 时走
+`min_by_key(backlogs)` 选「当前最空闲」：
+
+```
+抖动 → 某条子流队列上升 → 每包都判定 stalled
+     → 几条子流 backlog 交替变化 → 每包选到不同子流
+     → 同一 QUIC flow 被持续打散 → 持续乱序
+     → QUIC 持续判丢包 → cwnd 砍半后永远爬不回来（乱序没停过）
+```
+
+两个加重因素：
+
+* `UNORDERED_SPILL_BACKLOG = 64`，而 `TCP_CHANNEL_DEPTH = 512`。高吞吐下
+  健康 writer 轻易就排队几十到几百帧，**阈值几乎每包都被触发**，等于把
+  「本地队列瞬时深度」误当成「链路故障」。
+* 服务端 `Learned` 的 `peers` 是历史列表，连接断开/重连后**不删除旧
+  endpoint**。于是 `n` 漂移、`flow % n` 变化，包还可能被投给已死的 slot。
+
+这形成迟滞：cwnd 低 → 我们写入的数据少 → 外层 TCP 更多处于 app-limited
+→ BBR 的 `BtlBw` 估计长期偏低 → 更慢。只有新 QUIC connection 的初始
+burst 能打破它。
+
+### 修正
+
+| 项 | 旧 | 新 |
+| --- | --- | --- |
+| 选子流 | 每包调用 `pick_subflow` | **每个 rotation epoch 决策一次**，段内 64 包全部复用（`SpinTable::binding_or_compute`，CAS 定胜负） |
+| 段内子流死亡 | 每包重选、反复横跳 | `rebind()` **一次**，其余包沿用新绑定 |
+| spill 阈值 | 64 / 512（12.5%） | **384 / 512（75%）**，只有接近饱和才算 stall |
+| 服务端候选 peer | 历史 `Learned.peers`（含死连接） | `live_peers()` 按 `outbound` 活跃表过滤；live 集合变化折进 epoch，强制重决策一次 |
+| 控制面 `preferred` 已死 | 直接丢包 | 退化到任一活跃 endpoint |
+
+`pick_subflow` 本身保持纯函数、签名不变，所有旧测试不受影响。同 slot 的
+不同 flow 共享 counter 与绑定（原本就共享 counter），比互相踢导致每包重选
+要好得多。
+
+### 为什么这次能自愈
+
+段内严格一条子流 → 一个 shard → 一个 worker 写入 TUN → **零乱序**。
+QUIC 在 ACK 到达时按正常拥塞避免增长 cwnd，不再被持续误判为丢包；
+外层 TCP 也不再长期 app-limited。抖动结束后速率能自己爬回来，不需要
+销毁 connection。
+
+### 边界（必须说实话）
+
+* 外层仍是 TCP：丢段必重传、其后数据必须等待，seek 时旧 range 数据不能
+  丢弃。真实丢包路径上 HOL 仍在，这是载波性质。上游 `madeye/shadowvpn`
+  本身是 UDP 载波，`udp-over-tcp` 也只保证 datagram framing、不改变 HOL；
+  要彻底消除只能换 UDP 载波。
+* BBRv1 约每 10 秒的 `PROBE_RTT` 仍会造成短促下探，不是本代码。
+* 若 `ss -ti` 显示不是 `bbr`、或 qdisc 不是 `fq`，cwnd 恢复仍会慢。
+
+### 测试
+
+新增 4 个：`spin_table_binding_is_decided_once_per_epoch`、
+`binding_survives_backlog_flapping_within_a_run`（核心回归：backlog 在阈值
+上下逐包抖动时整段不换子流）、`rebind_holds_after_a_subflow_dies`、
+`live_peers_drops_dead_endpoints`。`transport.rs` 共 22 个测试。
+
+本环境无 Rust 工具链，**未做真实编译验证**；已完成全量括号配平、
+`live_peers` 闭包签名、`binding_or_compute` 的 `FnOnce` 生命周期、
+`choose_tx` / `choose_slot` 的 idx 边界与 `Buf` 生命周期核对。
+
+---
+
 ## 本轮：单流聚合全部子流 + 出站零拷贝（冲刺 200 Mbps）
 
 ### 症状
