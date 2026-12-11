@@ -5,7 +5,6 @@ edition = "2021"
 description = "A pre-shared-key (PSK), user-mode VPN using the shadowsocks AEAD wire scheme, over a configurable UDP or TCP carrier."
 license = "MIT"
 repository = "https://github.com/madeye/shadowvpn"
-homepage = "https://github.com/madeye/shadowvpn"
 documentation = "https://docs.rs/shadowvpn"
 readme = "README.md"
 keywords = ["vpn", "tunnel", "shadowsocks", "udp", "tcp", "aead"]
