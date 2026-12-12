@@ -1382,11 +1382,7 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
         // `window / RTT` is a hard ceiling for any single client connection.
         shadowvpn::net::log_single_stream_ceiling(cfg.tcp_window);
         if cfg.tcp_rotate_every == 0 {
-            info!(
-                "  ordered flows : PINNED to one subflow (no reordering; \
-                 health-checked every {} packets)",
-                shadowvpn::transport::PINNED_HEALTH_EVERY
-            );
+            info!("  ordered flows : PINNED to one subflow (no reordering)");
         } else {
             info!(
                 "  ordered flows : rotate every {} packets (adds reordering)",

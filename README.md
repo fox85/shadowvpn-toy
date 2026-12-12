@@ -119,48 +119,6 @@ not a normal burst; and the server filters its learned peer list down to
 endpoints with a live writer before choosing, so a reconnect cannot leave
 packets aimed at a dead connection.
 
-### Inner TCP is pinned — but the pin must not be permanent
-
-`tcp_rotate_every: 0` means `rotation_epoch(counter, 0) == 0` for every packet.
-That constant is also the binding-cache key, so in an earlier build an inner
-TCP connection's subflow was chosen **once, at process start, and never
-reconsidered**. Worse, the cache was indexed by `flow_hash % 64`, so every
-connection sharing a slot inherited the same subflow.
-
-The result was a TCP-in-TCP version of the same "collapse and never recover"
-symptom: after a wobble degraded that one subflow, the outer TCP connection
-went app-limited, BBR's `BtlBw` estimate decayed, and the inner TCP cwnd never
-climbed back. A new browser tab (new source port → new 5-tuple → new hash →
-another slot) recovered immediately; staying in the same tab did not.
-
-Three changes:
-
-| Item | Before | Now |
-| --- | --- | --- |
-| Binding ownership | `flow_hash % 64` shared by all flows in the slot | `SpinTable` tags each slot with the owning `flow_hash` (4096 slots) — a flow never inherits another flow's decision |
-| Health re-evaluation | never (`epoch` constant 0) | a slow tick every `PINNED_HEALTH_EVERY = 512` packets; while healthy it resolves back to `hash % n`, so **no reordering**, but a degraded/dead subflow can be left |
-| Dead subflow | waited for the next tick | `healthy` is checked per packet; a missing writer triggers exactly one re-decision, then the new choice is held |
-
-This is a health check, **not rotation**: `pick_subflow` still receives
-`spin = 0`, so an inner TCP stream stays strictly ordered on one subflow for
-its whole life unless that subflow actually fails.
-
-### ACK prioritisation in the write batch
-
-`tcp_write_loop` coalesces up to `WRITE_BATCH_FRAMES` frames into one `write`.
-TCP is a byte stream, so the order in which frames are appended **is** the
-order on the wire. An inner TCP pure ACK (40–52 byte IP packet) that lands
-behind ~64 KB of data frames arrives tens of milliseconds late: the inner RTT
-is inflated, and after a wobble that is enough to provoke a spurious RTO that
-resets cwnd to one segment — a major part of why TCP-in-TCP recovers so slowly.
-
-The batch is now split with a **stable** partition into small (≤ 512 bytes,
-covering an ACK plus salt/tag/obfs/`MAX_PADDING = 255`) and large frames, and
-small ones are written first. Order *within* each class is preserved, so data
-segments keep their exact sequence and no reordering is introduced; ACKs merely
-arrive earlier, which is harmless. The scratch vectors are reused, so this
-costs no allocation per batch.
-
 `udp_rotate_every: 0` restores strict pinning — useful only when a single
 subflow's `window / RTT` already exceeds the target. Values below 16 are
 
