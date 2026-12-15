@@ -71,7 +71,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -184,6 +184,14 @@ pub const DEFAULT_PADDING_MAX: usize = 64;
 /// This applies at any point in a connection's life, not just at the start —
 /// an established peer that starts sending garbage is dropped the same way.
 pub const STALLED_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Same as [`STALLED_FRAME_TIMEOUT`] but for a connection that has already
+/// authenticated. A probe must fail fast; an established carrier must not be
+/// reset because outer TCP is retransmitting a lost segment. Resetting it would
+/// drop a whole subflow and force every flow bound to it to re-decide at once —
+/// a burst of reordering on top of the loss that caused the stall, which is how
+/// a recoverable blip turns into a long QUIC throughput collapse.
+pub const VERIFIED_STALLED_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Accept-queue backlog for the server's TCP listener.
 pub const TCP_BACKLOG: u32 = 1024;
@@ -574,10 +582,33 @@ fn rotate_every(ordered_every: u32, unordered_every: u32, ordered: bool) -> u32 
     }
 }
 
-/// Number of independent rotation counters.
-const SPIN_SLOTS: usize = 64;
+/// Number of shards in the per-flow scheduler table.
+///
+/// Sharding keeps the lock cheap: unrelated flows rarely contend, while the
+/// map inside each shard is keyed by the **full** `flow_hash`, so a shard
+/// collision cannot make two flows share state.
+const SPIN_SHARDS: usize = 64;
 
-/// Per-flow rotation counters.
+/// Cap on entries per shard. A long-lived client sees many short-lived inner
+/// connections (DNS, HTTP/3 control, per-tab QUIC); without a bound the map
+/// would grow for the life of the process. The least-recently-used entry is
+/// evicted, which only costs that flow one extra decision.
+const SPIN_MAX_PER_SHARD: usize = 1024;
+
+/// Scheduler state belonging to exactly one inner 5-tuple.
+#[derive(Default)]
+struct FlowSpin {
+    /// Packet counter for this flow alone.
+    counter: u32,
+    /// Epoch for which `bound` is valid.
+    epoch: u32,
+    /// Chosen subflow index + 1; `0` means "not decided for this epoch yet".
+    bound: u32,
+    /// Monotonic last-use stamp, for bounded eviction.
+    used: u64,
+}
+
+/// Per-flow rotation counters and epoch bindings.
 ///
 /// ## Why not one global counter
 ///
@@ -585,78 +616,111 @@ const SPIN_SLOTS: usize = 64;
 /// any individual flow's epoch changes far more often than `every` — with a
 /// hundred concurrent flows a flow nominally rotating every 64 packets actually
 /// rotates almost every packet. That is precisely the continuous reordering
-/// inner TCP punishes (duplicate ACKs, spurious fast retransmit, halved window),
-/// and it is why enabling rotation could make throughput *worse*.
+/// QUIC/inner TCP punish, and it is why enabling rotation could make throughput
+/// worse.
 ///
-/// Indexed by `flow_hash % SPIN_SLOTS` so a flow advances its own counter. Two
-/// flows sharing a slot merely rotate somewhat faster than configured, which is
-/// harmless.
+/// ## Why not a `hash % N` array of atomics
+///
+/// That was the previous implementation and it had two failure modes which both
+/// produced the "video collapses to a few Mbit/s and only recovers when the tab
+/// is closed" symptom:
+///
+/// 1. **Collisions leak state.** `classify()` uses FNV-1a, whose low bits are
+///    weak for related 5-tuples (same client IP, nearby source ports — exactly
+///    what a browser opening several HTTP/3 connections produces). With 64 slots
+///    and a few dozen flows, collisions are near-certain. Colliding flows shared
+///    the counter (so each rotated faster than configured) *and* the cached
+///    `epoch`/`bound` pair (so one flow read the other's subflow choice, and
+///    each `epoch` store wiped the other's binding mid-run). A healthy flow was
+///    therefore continuously re-decided against fluctuating queue depths —
+///    sustained reordering, QUIC loss detection, exponential PTO backoff, and
+///    throughput tending to zero. Closing the tab destroyed the QUIC connection;
+///    the fresh source port produced a new hash and escaped the collision.
+/// 2. **Check-reset-decide was not atomic.** The epoch reset and the binding
+///    store were two separate atomic operations. Several workers send packets of
+///    one connection concurrently, so one packet could clear the binding another
+///    had just installed; both then ran `pick_subflow` against different
+///    instantaneous backlogs and the run broke in the middle.
+///
+/// A sharded map keyed by the full hash fixes both: state is per-flow, and the
+/// whole check-reset-decide sequence happens in one short critical section.
 ///
 /// The table also caches the **chosen subflow for the current rotation epoch**.
-/// This is essential: `pick_subflow` consults each subflow's instantaneous
-/// queue depth, and at high rates that depth fluctuates above and below the
-/// spill threshold on every single packet. Recomputing the choice per packet
-/// made one QUIC flow hop between subflows continuously, which QUIC reads as
-/// sustained loss — its congestion window collapsed and never recovered until
-/// the browser destroyed the connection (close the tab). One decision per
-/// epoch, reused for every packet in the run, removes that hysteresis.
+/// `pick_subflow` consults each subflow's instantaneous queue depth, which at
+/// high rate flaps above and below the spill threshold every packet; one
+/// decision per epoch, reused for the whole run, removes that hysteresis.
 pub struct SpinTable {
-    slots: [AtomicU32; SPIN_SLOTS],
-    /// Epoch for which `binds[i]` is valid.
-    epochs: [AtomicU32; SPIN_SLOTS],
-    /// Bound subflow index + 1; `0` means "not decided for this epoch yet".
-    binds: [AtomicU32; SPIN_SLOTS],
+    shards: [StdMutex<HashMap<u32, FlowSpin>>; SPIN_SHARDS],
+    stamp: AtomicU64,
+}
+
+/// Pick a shard. Mix first: FNV-1a's low bits are correlated for related
+/// 5-tuples, so `hash % SPIN_SHARDS` would pile a browser's connections onto a
+/// handful of shards. This only affects lock contention, never correctness —
+/// the map key is the full hash.
+fn shard_index(hash: u32) -> usize {
+    (hash.wrapping_mul(0x9e37_79b9).rotate_left(16) as usize) % SPIN_SHARDS
 }
 
 impl SpinTable {
-    /// Create a table with every per-flow counter starting at zero.
+    /// Create a table with no flows recorded yet.
     pub fn new() -> Self {
         Self {
-            slots: std::array::from_fn(|_| AtomicU32::new(0)),
-            epochs: std::array::from_fn(|_| AtomicU32::new(0)),
-            binds: std::array::from_fn(|_| AtomicU32::new(0)),
+            shards: std::array::from_fn(|_| StdMutex::new(HashMap::new())),
+            stamp: AtomicU64::new(0),
         }
+    }
+
+    /// Return a mutable entry, evicting the least-recently-used flow when the
+    /// shard is at capacity. `map` must be the shard for `hash`.
+    fn entry<'a>(
+        &self,
+        map: &'a mut HashMap<u32, FlowSpin>,
+        hash: u32,
+    ) -> &'a mut FlowSpin {
+        let stamp = self.stamp.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if map.len() >= SPIN_MAX_PER_SHARD && !map.contains_key(&hash) {
+            if let Some(old) = map.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| *k) {
+                map.remove(&old);
+            }
+        }
+        let e = map.entry(hash).or_insert_with(FlowSpin::default);
+        e.used = stamp;
+        e
     }
 
     /// Advance `flow_hash`'s counter by one and return the value to use.
     pub fn next(&self, flow_hash: u32) -> u32 {
-        let i = (flow_hash % SPIN_SLOTS as u32) as usize;
-        self.slots[i].fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+        let mut map = self.shards[shard_index(flow_hash)].lock().unwrap();
+        let fs = self.entry(&mut *map, flow_hash);
+        fs.counter = fs.counter.wrapping_add(1);
+        fs.counter
     }
 
     /// Return the subflow chosen for `epoch`, computing it **at most once per
-    /// epoch** even when many packets race on the same slot.
+    /// epoch** even when many packets race on the same flow.
     ///
-    /// `compute` is only called when no decision exists yet; concurrent first
-    /// packets may all run it, but a single `compare_exchange` winner fixes
-    /// the result and every other packet reads that same value.
+    /// `compute` is only called when no decision exists yet. The entire
+    /// check-reset-decide sequence is under one lock, so concurrent packets of
+    /// the same flow cannot clear each other's decision.
     pub fn binding_or_compute(
         &self,
         flow_hash: u32,
         epoch: u32,
         compute: impl FnOnce() -> usize,
     ) -> usize {
-        let i = (flow_hash % SPIN_SLOTS as u32) as usize;
-        if self.epochs[i].load(Ordering::Relaxed) != epoch {
-            self.epochs[i].store(epoch, Ordering::Relaxed);
-            self.binds[i].store(0, Ordering::Relaxed);
+        let mut map = self.shards[shard_index(flow_hash)].lock().unwrap();
+        let fs = self.entry(&mut *map, flow_hash);
+        if fs.epoch != epoch {
+            fs.epoch = epoch;
+            fs.bound = 0;
         }
-        let bound = self.binds[i].load(Ordering::Relaxed);
-        if bound != 0 {
-            return (bound - 1) as usize;
+        if fs.bound != 0 {
+            return (fs.bound - 1) as usize;
         }
         let idx = compute();
-        let encoded = (idx + 1) as u32;
-        match self.binds[i].compare_exchange(
-            0,
-            encoded,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => idx,
-            // Another packet in the same epoch won the race: use its choice.
-            Err(existing) => (existing.saturating_sub(1)) as usize,
-        }
+        fs.bound = (idx + 1) as u32;
+        idx
     }
 
     /// Force a new subflow for the rest of `epoch`. Used only when a bound
@@ -664,9 +728,10 @@ impl SpinTable {
     /// and re-deciding once keeps the remaining packets in order instead of
     /// flapping per packet while the replacement comes up.
     pub fn rebind(&self, flow_hash: u32, epoch: u32, idx: usize) {
-        let i = (flow_hash % SPIN_SLOTS as u32) as usize;
-        self.epochs[i].store(epoch, Ordering::Relaxed);
-        self.binds[i].store((idx + 1) as u32, Ordering::Relaxed);
+        let mut map = self.shards[shard_index(flow_hash)].lock().unwrap();
+        let fs = self.entry(&mut *map, flow_hash);
+        fs.epoch = epoch;
+        fs.bound = (idx + 1) as u32;
     }
 }
 
@@ -1139,7 +1204,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 } else {
                     FIRST_FRAME_TIMEOUT
                 }),
-                Some(ReadDeadline::Verified) if self.has_partial() => Some(STALLED_FRAME_TIMEOUT),
+                Some(ReadDeadline::Verified) if self.has_partial() => {
+                    Some(VERIFIED_STALLED_FRAME_TIMEOUT)
+                }
                 // Verified and idle: wait as long as it takes.
                 _ => None,
             };
@@ -2412,8 +2479,14 @@ mod tests {
     const TEST_PLAUSIBLE: usize = 4096;
 
     /// A `0` divisor must mean "never rotate", not "rotate every packet" —
-    /// the latter would divide by zero. The default is 0, i.e. pinned.
+    /// the latter would divide by zero.
     #[test]
+    fn rotation_epoch_zero_never_rotates() {
+        assert_eq!(TCP_ROTATE_EVERY, 0, "legacy alias stays pinned");
+        assert_eq!(rotation_epoch(0, 0), 0);
+        assert_eq!(rotation_epoch(12345, 0), 0);
+    }
+
     /// Regression: with the default rotation settings an *ordered* (inner TCP)
     /// flow must actually use every subflow over a long transfer. It used to be
     /// pinned forever (`DEFAULT_ORDERED_ROTATE == 0`), which made `subflows>1`
@@ -2473,12 +2546,6 @@ mod tests {
         assert_ne!(pick_subflow(&backlogs, 0x77, 0, true), pinned);
     }
 
-    fn rotation_epoch_zero_never_rotates() {
-        assert_eq!(TCP_ROTATE_EVERY, 0, "default must stay pinned");
-        assert_eq!(rotation_epoch(0, 0), 0);
-        assert_eq!(rotation_epoch(12345, 0), 0);
-    }
-
     /// Inner TCP rotates in long runs (it cannot tolerate frequent
     /// reordering); QUIC/video uses shorter runs. `every == 0` still means
     /// "never rotate" for opting out.
@@ -2529,6 +2596,79 @@ mod tests {
         // A different flow starts from zero, unaffected by the first one.
         assert_eq!(t.next(0xbbbb), 1);
         assert_eq!(t.next(0xbbbb), 2);
+    }
+
+    /// **Core regression for "QUIC video collapses to ~5 Mbit/s / 0 and only
+    /// recovers after closing the tab".** Two flows landing in the SAME shard
+    /// must not share a counter or a cached binding. The old `hash % 64` array
+    /// shared both, so a browser's several HTTP/3 connections (same IP, nearby
+    /// ports, weak FNV low bits) continuously wiped each other's decisions.
+    #[test]
+    fn colliding_shard_flows_keep_independent_state() {
+        let t = SpinTable::new();
+        let a = 0xaaaa_u32;
+        // Find a different hash that maps to the same shard.
+        let b = (1..4096u32)
+            .map(|d| a.wrapping_add(d))
+            .find(|h| shard_index(*h) == shard_index(a))
+            .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(shard_index(a), shard_index(b));
+
+        // Independent counters.
+        for _ in 0..10 {
+            t.next(a);
+        }
+        assert_eq!(t.next(b), 1, "counter leaked across a shard collision");
+        assert_eq!(t.next(b), 2);
+
+        // Independent bindings at the same epoch.
+        let epoch = 5;
+        assert_eq!(t.binding_or_compute(a, epoch, || 0), 0);
+        assert_eq!(t.binding_or_compute(b, epoch, || 3), 3);
+        // Neither flow's binding was wiped by the other.
+        assert_eq!(t.binding_or_compute(a, epoch, || 1), 0);
+        assert_eq!(t.binding_or_compute(b, epoch, || 1), 3);
+    }
+
+    /// Several workers send one connection concurrently. The check-reset-decide
+    /// sequence must be atomic, or one packet clears the binding another just
+    /// installed and the run breaks in the middle (reordering mid-segment).
+    #[test]
+    fn binding_is_atomic_under_concurrent_packets() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Barrier;
+        const THREADS: usize = 8;
+        const PACKETS: usize = 64;
+        let t = std::sync::Arc::new(SpinTable::new());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let barrier = std::sync::Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::new();
+        for _ in 0..THREADS {
+            let (t, calls, barrier) = (
+                std::sync::Arc::clone(&t),
+                std::sync::Arc::clone(&calls),
+                std::sync::Arc::clone(&barrier),
+            );
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..PACKETS {
+                    let idx = t.binding_or_compute(0x1234, 7, || {
+                        calls.fetch_add(1, AtomicOrdering::Relaxed);
+                        2
+                    });
+                    assert_eq!(idx, 2, "binding broke inside one epoch");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            calls.load(AtomicOrdering::Relaxed),
+            1,
+            "compute ran more than once for one epoch"
+        );
     }
 
     /// One decision per rotation epoch, no matter how many packets ask.

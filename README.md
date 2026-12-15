@@ -113,14 +113,22 @@ stopped. The visible symptom was: after one network wobble the stream sat at
 one QUIC connection, i.e. the same inner 5-tuple and the same flow hash), but
 closing and reopening the tab did (new connection, new source port, new hash).
 
+**State is per-flow, not per-slot.** The scheduler table is sharded (for lock
+cost) but keyed by the **full** inner-5-tuple hash, so two flows landing in the
+same shard never share a packet counter or a cached subflow decision. An earlier
+`hash % 64` array shared both: `classify()` uses FNV-1a, whose low bits are
+weak for a browser's several HTTP/3 connections (same IP, nearby ports), so
+collisions were common. Colliding flows rotated faster than configured and
+wiped each other's epoch bindings mid-run — the same sustained-reordering
+collapse as above, but intermittent and dependent on how many tabs were open.
+The whole check-reset-decide sequence also now runs under one lock, because
+several workers send packets of the same connection concurrently.
+
 Stall protection is therefore deliberately coarse: the backlog threshold is
 `384` of the `512`-frame channel (~75% full), i.e. a genuine near-saturation,
 not a normal burst; and the server filters its learned peer list down to
 endpoints with a live writer before choosing, so a reconnect cannot leave
 packets aimed at a dead connection.
-
-`udp_rotate_every: 0` restores strict pinning — useful only when a single
-subflow's `window / RTT` already exceeds the target. Values below 16 are
 
 `udp_rotate_every: 0` restores strict pinning — useful only when a single
 subflow's `window / RTT` already exceeds the target. Values below 16 are

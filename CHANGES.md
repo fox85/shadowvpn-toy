@@ -1,3 +1,63 @@
+## 修复 QUIC 视频流仍会坍缩到 ~5 Mbit/s / 0（调度器状态串味 + 非原子决策）
+
+现象：epoch 级绑定、spill 阈值、零拷贝批量 I/O 都做完之后，QUIC 视频仍会
+偶发跌到 5 Mbit/s 甚至 0；换视频无效、关标签页才恢复。说明污染仍是
+**按内层 flow 绑定、且不会自愈**。
+
+### 根因 1：`SpinTable` 按 `flow_hash % 64` 共享原子槽
+
+`classify()` 用 FNV-1a，**低位对相关五元组分布很差**——浏览器同时开多条
+HTTP/3 连接时是同一客户端 IP、相邻源端口，低 6 位高度相关。于是几十条流
+撞进 64 个 slot 里的少数几个，且三个数组（`slots` / `epochs` / `binds`）
+**全部共享**：
+
+* 碰撞流共用 counter → 每条流的 epoch 前进速度是所有碰撞流之和 → 名义
+  "每 64 包换段"实际远快于此，退化成高频打散；
+* 碰撞流共用缓存键（只有 epoch，没有 flow_hash）→ 流 B 读到流 A 的子流
+  选择，且每次 `epochs[i].store()` / `binds[i].store(0)` 都把对方的绑定清掉
+  → 段内反复重决策 → 持续乱序 → QUIC 判丢包、PTO 指数退避 → 吞吐趋零。
+
+关标签页销毁 QUIC connection，新连接换源端口 → 新 hash → 逃出碰撞，正好
+对上症状。
+
+### 根因 2：check-reset-decide 不是原子操作
+
+原实现是两个独立原子步骤：先 `epochs[i].store(epoch); binds[i].store(0)`，
+再读 `binds[i]` / `compare_exchange`。多个 worker 并发处理**同一条**连接时，
+一个包会清掉另一个刚装好的绑定，两者各自跑 `pick_subflow`（依赖瞬时
+backlogs）→ 同一段内换了子流。
+
+### 修正
+
+* `SpinTable` 改为 **64 分片 `Mutex<HashMap<u32, FlowSpin>>`，按完整
+  `flow_hash` 精确索引**；`shard_index` 先混合高位再取模，只影响锁竞争、
+  不影响正确性。碰撞不再泄露任何状态。
+* 整个 check-reset-decide 在**一个短临界区**内完成，天然对同流并发原子。
+  每分片上限 1024 条，LRU 淘汰，防止长跑客户端无限增长。
+* `pub API`（`next` / `binding_or_compute` / `rebind`）签名不变，调用点零改动。
+
+### 配套：放宽已验证连接的半帧超时
+
+新增 `VERIFIED_STALLED_FRAME_TIMEOUT = 15s`，已验证连接持半帧时用；探测仍用
+`STALLED_FRAME_TIMEOUT = 3s` / `FIRST_FRAME_TIMEOUT = 10s`，反探测不变。
+理由：外层 TCP 丢包重传时半帧可能滞留数秒，3 秒就 RST 会把一次可恢复的
+丢包升级成整条子流断开 + 全部绑定该子流的流同时重决策——正是在丢包之上
+再叠一轮大范围乱序，把短暂抖动放大成长时间坍缩。
+
+### 未改动
+
+`DEFAULT_UNORDERED_ROTATE = 64`、`DEFAULT_ORDERED_ROTATE = 256`、
+`UNORDERED_SPILL_BACKLOG = 384`、`TCP_CHANNEL_DEPTH = 512`、
+`TCP_NOTSENT_LOWAT = 64 KiB`、帧格式、padding、UDP 数据面，一律不动。
+
+新增 2 个回归测试：同分片的两条流 counter/binding 互不干扰；8 线程并发
+对同一 flow 调用时 `compute` 只跑一次。另修正此前 `#[test]` 属性错位
+（`rotation_epoch_zero_never_rotates` 未被注册、另一函数重复 `#[test]`）。
+`transport.rs` 现 27 个测试。
+
+边界不变：外层仍是 TCP 载波，真实丢包的队头阻塞与 BBRv1 每 ~10 秒的
+`PROBE_RTT` 不属于调度器可修范围。
+
 ## subflows 配置形同虚设：ordered 永久钉住 + accept 串行化（本轮修复）
 
 现象：配 `subflows=2` 不但没提速，反而比 `subflows=1` 慢很多。
