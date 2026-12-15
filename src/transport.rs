@@ -1608,13 +1608,13 @@ impl TcpHub {
                         let (out_tx, out_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
                         hub.outbound.write().await.insert(peer, out_tx);
 
-                        let hub3 = Arc::clone(&hub2);
+                        let hub3 = Arc::clone(&hub);
                         let inbound_tx = inbound.clone();
                         let read_abort = Arc::clone(&abort);
                         // Cloned *before* the spawn: the closure is `move`, so
-                        // reaching for `hub2` inside it would move the whole Arc
-                        // out of the accept loop, which needs it again on the
-                        // next iteration.
+                        // reaching for the outer Arc inside it would move the
+                        // whole Arc out of the accept loop, which needs it again
+                        // on the next iteration.
                         tokio::spawn(async move {
                             if let Err(e) = tcp_read_loop(
                                 reader,
@@ -1636,8 +1636,11 @@ impl TcpHub {
                             abort.signal(),
                             padding,
                         ));
+                        info!(
+                            "tcp: accepted connection from {peer} (live subflows now {})",
+                            hub.outbound.read().await.len()
+                        );
                         });
-                        info!("tcp: accepted connection from {peer} (live subflows now {})", hub.outbound.read().await.len());
                     }
                     Err(e) => {
                         warn!("tcp accept failed: {e}; retrying");
