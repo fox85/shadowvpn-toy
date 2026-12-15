@@ -500,9 +500,9 @@ pub const UDP_ROTATE_EVERY: u32 = DEFAULT_UNORDERED_ROTATE;
 /// pin, accepting the single-subflow ceiling). It is deliberately independent
 /// of [`DEFAULT_UNORDERED_ROTATE`]: QUIC/video flows have a different
 /// reordering budget than inner TCP.
-/// Default is **0 (pinned)**: see the rationale in
-/// [`DEFAULT_ORDERED_ROTATE`]. Only enable it when `window / RTT` is actually
-/// the binding constraint.
+/// Legacy alias kept at 0 to preserve strict-pinning semantics for downstream
+/// code; the configured default is [`DEFAULT_ORDERED_ROTATE`]. Only enable
+/// rotation when `window / RTT` is actually the binding constraint.
 pub const TCP_ROTATE_EVERY: u32 = 0;
 
 /// Default configured value for ordered-flow rotation.
@@ -2479,15 +2479,17 @@ mod tests {
         assert_eq!(rotation_epoch(12345, 0), 0);
     }
 
-    /// Inner TCP stays pinned (it cannot tolerate reordering); QUIC/video
-    /// rotates in long runs so one flow can use every subflow's window.
-    /// `every == 0` still means "never rotate".
+    /// Inner TCP rotates in long runs (it cannot tolerate frequent
+    /// reordering); QUIC/video uses shorter runs. `every == 0` still means
+    /// "never rotate" for opting out.
     #[test]
     fn rotation_epoch_defaults() {
-        assert_eq!(DEFAULT_ORDERED_ROTATE, 0);
+        assert_eq!(DEFAULT_ORDERED_ROTATE, 256);
         assert_eq!(DEFAULT_UNORDERED_ROTATE, 64);
         assert_eq!(rotation_epoch(0, DEFAULT_ORDERED_ROTATE), 0);
-        assert_eq!(rotation_epoch(10_000, DEFAULT_ORDERED_ROTATE), 0);
+        assert_eq!(rotation_epoch(255, DEFAULT_ORDERED_ROTATE), 0);
+        assert_eq!(rotation_epoch(256, DEFAULT_ORDERED_ROTATE), 1);
+        assert_eq!(rotation_epoch(10_000, DEFAULT_ORDERED_ROTATE), 39);
         // A whole 64-packet run shares one epoch.
         assert_eq!(rotation_epoch(0, DEFAULT_UNORDERED_ROTATE), 0);
         assert_eq!(rotation_epoch(63, DEFAULT_UNORDERED_ROTATE), 0);
