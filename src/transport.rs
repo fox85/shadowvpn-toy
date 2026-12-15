@@ -382,7 +382,16 @@ fn pick_subflow(backlogs: &[usize], hash: u32, spin: u32, ordered: bool) -> usiz
         // 0 the epoch is a constant 0 and this degenerates to the old strict
         // pinning.
         let target = ((hash ^ spin) % n as u32) as usize;
-        if backlogs[target] != DEAD && backlogs[target] <= ORDERED_SPILL_BACKLOG {
+        // `spin` is constant 0 exactly when rotation is disabled, so it doubles
+        // as the "rotation on" flag without threading another argument through
+        // this hot function. Pinned (spin==0): only move on death/queue.
+        // Rotating: a whole run sits on one subflow, staying in order inside the
+        // run while all N subflows stay in flight across runs.
+        if spin == 0 {
+            if backlogs[target] != DEAD {
+                return target;
+            }
+        } else if backlogs[target] != DEAD && backlogs[target] <= ORDERED_SPILL_BACKLOG {
             return target;
         }
         // Dead, or queueing. Prefer *a* working subflow over none: the
@@ -512,7 +521,7 @@ pub const TCP_ROTATE_EVERY: u32 = 0;
 /// and the ceiling is set by the window you configured. Raise it (64 is a
 /// reasonable start) only if you are window/RTT-limited and cannot enlarge the
 /// window further.
-pub const DEFAULT_ORDERED_ROTATE: u32 = 0;
+pub const DEFAULT_ORDERED_ROTATE: u32 = 256;
 
 /// Backlog (queued frames) at which an ordered flow abandons its current
 /// subflow for the least loaded one.
@@ -1552,7 +1561,17 @@ impl TcpHub {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer)) => {
-                        if let Err(e) = crate::net::configure_tcp_stream(&stream, hub2.opts.window) {
+                        // Tune + register in a child task. Doing it inline made
+                        // `accept()` serial: several setsockopt calls plus a
+                        // `dup(2)` per connection, while the client dials all N
+                        // subflows concurrently — so subflow N-1 could not even
+                        // begin its handshake until N-2 finished registering.
+                        // With N=2 that erased the parallelism and made
+                        // `subflows=2` slower than `subflows=1`.
+                        let hub = Arc::clone(&hub2);
+                        let inbound = tx.clone();
+                        tokio::spawn(async move {
+                        if let Err(e) = crate::net::configure_tcp_stream(&stream, hub.opts.window) {
                             debug!("could not tune accepted TCP stream from {peer}: {e}");
                         }
                         // Duplicate the fd *before* splitting: `setsockopt`
@@ -1575,7 +1594,7 @@ impl TcpHub {
                         let abort = Arc::new(ConnAbort::new().with_fd(dup_fd));
                         #[cfg(not(unix))]
                         let abort = Arc::new(ConnAbort::new());
-                        hub2.aborts.write().await.insert(peer, Arc::clone(&abort));
+                        hub.aborts.write().await.insert(peer, Arc::clone(&abort));
 
                         // Share one socket between the two tasks instead of
                         // splitting it: see `SharedRead` for why.
@@ -1583,14 +1602,14 @@ impl TcpHub {
                         let reader = SharedRead(Arc::clone(&shared));
                         let writer = SharedWrite(Arc::clone(&shared));
 
-                        let conn_opts = hub2.opts.clone();
+                        let conn_opts = hub.opts.clone();
                         let padding = conn_opts.padding;
 
                         let (out_tx, out_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
-                        hub2.outbound.write().await.insert(peer, out_tx);
+                        hub.outbound.write().await.insert(peer, out_tx);
 
                         let hub3 = Arc::clone(&hub2);
-                        let inbound_tx = tx.clone();
+                        let inbound_tx = inbound.clone();
                         let read_abort = Arc::clone(&abort);
                         // Cloned *before* the spawn: the closure is `move`, so
                         // reaching for `hub2` inside it would move the whole Arc
@@ -1617,7 +1636,8 @@ impl TcpHub {
                             abort.signal(),
                             padding,
                         ));
-                        info!("tcp: accepted connection from {peer}");
+                        });
+                        info!("tcp: accepted connection from {peer} (live subflows now {})", hub.outbound.read().await.len());
                     }
                     Err(e) => {
                         warn!("tcp accept failed: {e}; retrying");
@@ -2391,6 +2411,65 @@ mod tests {
     /// A `0` divisor must mean "never rotate", not "rotate every packet" —
     /// the latter would divide by zero. The default is 0, i.e. pinned.
     #[test]
+    /// Regression: with the default rotation settings an *ordered* (inner TCP)
+    /// flow must actually use every subflow over a long transfer. It used to be
+    /// pinned forever (`DEFAULT_ORDERED_ROTATE == 0`), which made `subflows>1`
+    /// a no-op for TCP-in-TCP — the reason configuring 2 subflows could end up
+    /// slower than 1 (all streams stacked on one window, plus the accept path
+    /// serialising every new connection).
+    #[test]
+    fn ordered_flow_uses_every_subflow_across_runs() {
+        let n = 4usize;
+        let mut seen = std::collections::HashSet::new();
+        let table = SpinTable::new();
+        for pkt in 0u32..4096 {
+            let epoch = rotation_epoch(pkt, DEFAULT_ORDERED_ROTATE);
+            let backlogs = vec![0usize; n];
+            let idx = table.binding_or_compute(0xABC, epoch, || {
+                pick_subflow(&backlogs, 0xABC, epoch, true)
+            });
+            seen.insert(idx);
+        }
+        assert_eq!(
+            seen.len(),
+            n,
+            "ordered flow must walk all {n} subflows across runs, reached {seen:?}"
+        );
+    }
+
+    /// A single run must stay on ONE subflow: that is what keeps the byte
+    /// stream in order (no spurious retransmits) while still aggregating.
+    #[test]
+    fn ordered_flow_holds_one_subflow_within_a_run() {
+        let n = 4usize;
+        let backlogs = vec![0usize; n];
+        const RUN: u32 = DEFAULT_ORDERED_ROTATE;
+        let epoch = rotation_epoch(123_456, RUN);
+        let first = pick_subflow(&backlogs, 0x55, epoch, true);
+        for delta in 0..RUN {
+            let e = rotation_epoch(123_456_u32.wrapping_add(delta), RUN);
+            assert_eq!(
+                pick_subflow(&backlogs, 0x55, e, true),
+                first,
+                "same run must resolve to the same subflow (delta {delta})"
+            );
+        }
+    }
+
+    /// `rotate == 0` must remain strict pinning: zero reordering, the flow only
+    /// leaves a dead subflow. This is the documented opt-out.
+    #[test]
+    fn ordered_flow_pinned_when_rotation_disabled() {
+        let n = 4usize;
+        let mut backlogs = vec![0usize; n];
+        let pinned = pick_subflow(&backlogs, 0x77, 0, true);
+        for _ in 0..200 {
+            assert_eq!(pick_subflow(&backlogs, 0x77, 0, true), pinned);
+        }
+        backlogs[pinned] = usize::MAX;
+        assert_ne!(pick_subflow(&backlogs, 0x77, 0, true), pinned);
+    }
+
     fn rotation_epoch_zero_never_rotates() {
         assert_eq!(TCP_ROTATE_EVERY, 0, "default must stay pinned");
         assert_eq!(rotation_epoch(0, 0), 0);

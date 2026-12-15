@@ -84,7 +84,7 @@ So the two inner protocols get different treatment:
 
 | Inner protocol | Placement (default) | Why |
 | --- | --- | --- |
-| **TCP** | pinned to one subflow (`tcp_rotate_every: 0`) | It is already ordered and recovers from loss itself; reordering it causes duplicate ACKs and spurious fast retransmits. |
+| **TCP** | 256-packet runs across subflows (`tcp_rotate_every`; `0` = pin to one) | A whole run stays on one subflow so the byte stream is never reordered inside the run, while runs spread over all subflows so `subflows=N` actually aggregates. `0` = strict pinning (old behaviour). |
 | **UDP / QUIC / video** | walks **every** subflow in 64-packet in-order runs (`udp_rotate_every: 64`) | One stream draws on `N` congestion windows, so its ceiling is `N x window / RTT`. All 64 frames of a run go down one subflow → one shard → one inbound worker, so the run is strictly ordered; only the boundary between runs can interleave. |
 
 **Why the run is long.** An earlier build rotated every 4 packets. Each

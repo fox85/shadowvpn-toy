@@ -1810,7 +1810,7 @@ mod tests {
                 padding: None,
                 workers: None,
                 tcp_window_mb: None,
-                tcp_rotate_every: None,
+                tcp_rotate_every: Some(256),
                 udp_rotate_every: None,
                 reconnect_interval: None,
                 reconnect_max: None,
@@ -1857,7 +1857,7 @@ mod tests {
                 padding: None,
                 workers: None,
                 tcp_window_mb: None,
-                tcp_rotate_every: None,
+                tcp_rotate_every: Some(256),
                 udp_rotate_every: None,
                 reconnect_interval: None,
                 reconnect_max: None,
@@ -1903,7 +1903,7 @@ mod tests {
             padding: None,
             workers: None,
             tcp_window_mb: None,
-            tcp_rotate_every: None,
+            tcp_rotate_every: Some(256),
             udp_rotate_every: None,
             reconnect_interval: None,
             reconnect_max: None,
@@ -2071,7 +2071,7 @@ mod tests {
             peer_ip: Some(Ipv4Addr::new(10, 0, 0, 1)),
             ..ClientArgs::empty()
         };
-        assert_eq!(args.resolve().unwrap().tcp_rotate_every, 0);
+        assert_eq!(args.resolve().unwrap().tcp_rotate_every, 256);
         // QUIC/video aggregates all subflows in long, in-order runs by
         // default: pinning it to one connection caps a single stream at
         // `window / RTT` and leaves the other subflows idle.
@@ -2581,7 +2581,7 @@ mod tests {
             padding: None,
             workers: None,
             tcp_window_mb: None,
-            tcp_rotate_every: None,
+            tcp_rotate_every: Some(256),
             udp_rotate_every: None,
             reconnect_interval: None,
             reconnect_max: None,
@@ -2674,7 +2674,7 @@ mod tests {
             padding: None,
             workers: None,
             tcp_window_mb: None,
-            tcp_rotate_every: None,
+            tcp_rotate_every: Some(256),
             udp_rotate_every: None,
             reconnect_interval: None,
             reconnect_max: None,

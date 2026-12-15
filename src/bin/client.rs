@@ -219,6 +219,14 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
     let transport = if cfg.transport.is_tcp() {
         drop(udp_socket); // unused on the TCP path
         info!("opening {subflows} parallel TCP subflow(s) to the server");
+        // Make the effective multipath setup observable. `subflows` used to look
+        // like a no-op because a single inner flow can be pinned to one subflow,
+        // so "N configured" never meant "N carrying traffic"; printing the
+        // rotation settings explains what the N connections will actually do.
+        info!(
+            "subflow routing: unordered(QUIC/UDP) run={} pkts, ordered(TCP) run={} pkts              (0 = pinned to one subflow)",
+            cfg.udp_rotate_every, cfg.tcp_rotate_every
+        );
         Transport::tcp_client(
             server_addr,
             subflows,

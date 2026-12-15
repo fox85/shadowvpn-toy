@@ -1,3 +1,32 @@
+## subflows 配置形同虚设：ordered 永久钉住 + accept 串行化（本轮修复）
+
+现象：配 `subflows=2` 不但没提速，反而比 `subflows=1` 慢很多。
+
+两条独立原因叠加：
+
+1. **ordered 流永久钉死在 1 条子流**：`DEFAULT_ORDERED_ROTATE = 0` 时 `rotation_epoch()`
+   恒为 0， SpinTable 绑定永不重算；TCP-in-TCP（内层是字节流、ordered=true）因此
+   永远只走 1 条子流，另外 N-1 条连接只跑 keepalive。且 `pick_subflow` 的 ordered
+   分支完全忽略 `spin`，即使配了 `tcp_rotate_every>0` 也不按 epoch 轮转。
+   => 默认改 `DEFAULT_ORDERED_ROTATE = 256`：一“段”256 包固定同一子流（段内严格有序、
+      不会触发内层 TCP 乱序重传），跨段轮到下一子流，N 条子流窗口真正叠加。
+      `pick_subflow` ordered 分支：spin==0 仍严格钉住（opt-out 语义不变）；spin!=0
+      时按 (hash^epoch)%n 落点，段长由调用方 epoch 保证。
+2. **服务端 accept 循环串行注册**：每条新连接 inline 做 setsockopt + dup + 通道注册，
+   而客户端是并发 dial 全部 N 条——后一条连接的握手要等前一条注册完才开始。
+   N=2 时这部分开销超过聚合收益，所以更慢。=> accept 后 spawn 子任务完成
+   tune+register，accept 循环立刻回到监听。
+
+可观测性：客户端启动日志打印 unordered/ordered 各自的 run 长度（0=钉住）；
+服务端 accept 打印当前 live 子流数。便于一眼判断 N 条连接是否真的都承载流量。
+
+新增 3 个测试：ordered 跨 4096 包走满全部子流、段内 256 包不换子流、
+rotate=0 仍严格钉住且只在子流死亡时迁移一次。
+
+边界：外层仍是 TCP 载波，真实丢包的队头阻塞无法由调度器消除；
+单条超大流聚合上限 ≈ N × 单子流 window/RTT，需要两端 subflows 与
+tcp_rotate_every 配置一致才生效。
+
 # ShadowVPN 0.7.0 — 可选 TCP 载波 + 可关闭加密
 
 基于上游 `madeye/shadowvpn`（UDP PSK 用户态 VPN，shadowsocks AEAD UDP 线格式）改造。
