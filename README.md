@@ -110,6 +110,28 @@ treated as a separate flow, landed on a different subflow, and could be held
 behind that subflow's own retransmission. The receiver then declared perfectly
 delivered packets lost. Both directions now share one subflow choice.
 
+**One writer for the TCP inbound path.** Frames arriving on several
+subflows are interleaved by their reader tasks into a single inbound channel;
+dispatching that interleaving to several worker tasks let them write the same
+TUN fd concurrently. Even with a flow pinned to one subflow, a reconnect or a
+stale cached index changed its shard, so the tail of one worker's batch and the
+head of another's swapped places — a gap QUIC reads as loss. The TCP carrier
+now uses **one inbound processor** (write order == arrival order); the UDP
+carrier keeps its shard-based fan-out because `recv()` there already provides
+a total order. Outbound encryption still uses all workers. On x64 one core's
+AEAD throughput is several Gbit/s, and on the small ARM parts discussed here
+it is still far above the tunnel's ceiling, so this is not a throughput trade.
+
+**The live endpoint set is canonically ordered.** The server's learned peer
+list is a *history*: learning appends after a reconnect, unlearning removes
+with `retain`, and a full table rotates entries. `choose_tx` caches an index
+into the live subset for a whole epoch, so an unstable order made the same
+index point at a different endpoint mid-flow — silently moving a QUIC flow to
+another connection. The live set is now sorted and deduplicated, and its
+fingerprint (not merely its length) is folded into the cache key, so any
+reconnect forces exactly one fresh decision. This closes the case where one
+connection dies and its replacement appears **without changing the count**.
+
 **One decision per flow.** The scheduler caches the chosen subflow for the
 whole rotation epoch and reuses it for every packet; only a dead connection
 forces a single re-decision. It does **not** re-run `min_by_key(backlogs)` per

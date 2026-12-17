@@ -994,11 +994,60 @@ fn backlog(slot: Option<&mpsc::Sender<Buf>>) -> usize {
 /// that historical list makes `n` drift, which changes `flow % n` and can
 /// send a packet into a dead slot. `TcpHub::outbound` is the authority on
 /// what is actually alive right now.
+///
+/// The result is **canonically ordered** (sorted, deduplicated), because
+/// `choose_tx` caches an index into this list for a whole rotation epoch and
+/// the history list's order drifts as endpoints are learned and unlearned.
 fn live_peers<F>(peers: &[SocketAddr], is_live: F) -> Vec<SocketAddr>
 where
     F: Fn(&SocketAddr) -> bool,
 {
-    peers.iter().filter(|p| is_live(*p)).copied().collect()
+    let mut live: Vec<SocketAddr> = peers.iter().filter(|p| is_live(*p)).copied().collect();
+    // **Canonical order is required for correctness, not just tidiness.**
+    // `Learned.peers` is a history list: `learn()` appends a new endpoint after
+    // a reconnect, `unlearn()` removes a dead one with `retain`, and once the
+    // table is full it does `remove(0)` + `push`. So the *same index* can point
+    // at a different endpoint over time. `choose_tx` caches a subflow index for
+    // a whole rotation epoch; with an unstable list that index silently moved a
+    // live QUIC flow onto another connection, which reordered everything already
+    // in flight on the old one. Sorting makes the index a stable identity.
+    live.sort_unstable();
+    live.dedup();
+    live
+}
+
+/// Stable fingerprint of the live endpoint set, folded into the scheduler's
+/// cache key.
+///
+/// Folding in only `live.len()` was not enough: a reconnect can remove one
+/// endpoint and add another **without changing the length**, so the cached
+/// index stayed "valid" while pointing at a different peer. Any change in the
+/// set now forces exactly one fresh decision per flow, then the binding holds
+/// again for the rest of the epoch.
+fn live_fingerprint(live: &[SocketAddr]) -> u32 {
+    let mut h: u32 = 0x811c9dc5;
+    let mut absorb = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+    };
+    absorb(&(live.len() as u32).to_le_bytes());
+    for p in live {
+        match p {
+            SocketAddr::V4(a) => {
+                absorb(&[4]);
+                absorb(&a.ip().octets());
+                absorb(&a.port().to_le_bytes());
+            }
+            SocketAddr::V6(a) => {
+                absorb(&[6]);
+                absorb(&a.ip().octets());
+                absorb(&a.port().to_le_bytes());
+            }
+        }
+    }
+    h
 }
 
 /// How long [`FrameReader::next_frame`] may block on a read.
@@ -1865,10 +1914,13 @@ impl TcpHub {
             rotation_epoch(self.spins.next(h.hash), every)
         };
         // `run` is the clean rotation epoch used by `pick_subflow`. The cache
-        // key additionally folds in the size of the live set: on a reconnect
-        // it changes, forcing one fresh decision instead of a cached index
-        // silently pointing at a *different* peer after the list shrinks.
-        let cache_key = run ^ (live.len() as u32).wrapping_mul(0x9e37_79b9);
+        // key additionally folds in a fingerprint of the **live endpoint set**:
+        // on any reconnect it changes, forcing one fresh decision instead of a
+        // cached index silently pointing at a different peer. Folding in only
+        // the length missed the common case where one connection dies and its
+        // replacement arrives at the same time — exactly the "occasional"
+        // collapse that was so hard to reproduce.
+        let cache_key = run ^ live_fingerprint(&live).wrapping_mul(0x9e37_79b9);
         let mut idx = self.spins.binding_or_compute(h.hash, cache_key, || {
             let backlogs: Vec<usize> =
                 live.iter().map(|p| backlog(outbound.get(p))).collect();
@@ -2830,6 +2882,56 @@ mod tests {
         let live = live_peers(&peers, |p| alive.contains(p));
         assert_eq!(live, vec![a, c]);
         assert!(live_peers(&peers, |_| false).is_empty());
+    }
+
+    /// **Core regression for "occasional 2 Mbit/s / zero after a wobble"**:
+    /// the live set must be canonically ordered, so that a cached subflow
+    /// index keeps pointing at the same endpoint regardless of the order in
+    /// which `Learned` happened to learn / unlearn peers.
+    #[test]
+    fn live_peers_order_is_canonical_and_stable() {
+        let a: SocketAddr = "203.0.113.1:1".parse().unwrap();
+        let b: SocketAddr = "203.0.113.2:2".parse().unwrap();
+        let c: SocketAddr = "203.0.113.3:3".parse().unwrap();
+        // Learning order (b learned first, then a, then c) must not matter.
+        let first = live_peers(&[b, a, c], |_| true);
+        let reordered = live_peers(&[c, b, a], |_| true);
+        assert_eq!(first, vec![a, b, c]);
+        assert_eq!(first, reordered, "index changed with learn order");
+
+        // A reconnect that replaces one endpoint while the *length* stays the
+        // same must still be visible to the cache key.
+        let before = live_peers(&[a, b, c], |p| *p != b);
+        let after = live_peers(&[a, b, c], |p| *p != c);
+        assert_eq!(before.len(), after.len());
+        assert_ne!(live_fingerprint(&before), live_fingerprint(&after));
+        assert_eq!(live_fingerprint(&[a, b]), live_fingerprint(&[b, a]));
+    }
+
+    /// Cached bindings are keyed by a fingerprint of the live set, so a
+    /// reconnect forces one fresh decision instead of leaving a stale index
+    /// pointing at a different peer mid-flow.
+    #[test]
+    fn live_set_change_invalidates_cached_binding() {
+        let a: SocketAddr = "203.0.113.1:1".parse().unwrap();
+        let b: SocketAddr = "203.0.113.2:2".parse().unwrap();
+        let c: SocketAddr = "203.0.113.3:3".parse().unwrap();
+        let t = SpinTable::new();
+        let hash = 0x9e37_79b9;
+        let run = 0u32;
+        let key = |live: &[SocketAddr]| run ^ live_fingerprint(live).wrapping_mul(0x9e37_79b9);
+
+        let live1 = live_peers(&[a, b], |_| true);
+        let idx1 = t.binding_or_compute(hash, key(&live1), || 1);
+        // Same flow, same run, same set: decision is reused.
+        assert_eq!(t.binding_or_compute(hash, key(&live1), || 0), idx1);
+
+        // One endpoint dies and another appears (length unchanged — the old
+        // len()-based key would NOT have noticed).
+        let live2 = live_peers(&[a, b, c], |p| *p != b);
+        assert_eq!(live1.len(), live2.len());
+        assert_ne!(key(&live1), key(&live2));
+        assert_eq!(t.binding_or_compute(hash, key(&live2), || 0), 0);
     }
 
     /// When rotation is explicitly enabled, an unordered flow abandons a

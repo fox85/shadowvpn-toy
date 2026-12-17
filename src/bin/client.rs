@@ -823,10 +823,12 @@ async fn tun_to_net(
 /// Loop B: receive datagrams from the server, decrypt, and write the resulting
 /// IP packet to the TUN device.
 ///
-/// Pipelined so UDP receives overlap decryption + the TUN write: a **reader**
+/// Pipelined so receives overlap decryption + the TUN write: a **reader**
 /// drains the socket into a bounded channel (so reply bursts are not dropped
-/// while a packet is being decrypted), and a single **processor** de-obfuscates,
-/// decrypts, and writes to TUN (order preserved).
+/// while a packet is being decrypted), and one or more **processors**
+/// de-obfuscate, decrypt, and write to TUN. On the TCP carrier there is exactly
+/// one processor so the write order equals the arrival order; see the comment
+/// on `slots` below for why multiple writers reorder QUIC data.
 #[allow(clippy::too_many_arguments)]
 async fn net_to_tun(
     tun: Arc<TunDevice>,
@@ -840,14 +842,37 @@ async fn net_to_tun(
     magic_suffix: String,
     workers: usize,
 ) -> Result<()> {
-    // Fan out to several workers: decryption is per-packet CPU work, and one
-    // task doing it serially caps throughput at roughly one core. Distributing
-    // by subflow index keeps each worker's share stable.
+    // **TCP carrier: one writer.** On the UDP carrier, datagrams arrive as one
+    // stream, so sharding the AEAD work is a pure win — `recv()` already gives
+    // a total order and every worker's share is a subsequence of it.
+    //
+    // The TCP carrier is different: frames arrive on several independent
+    // connections, each with its own cwnd, RTT and retransmit queue, and their
+    // reader tasks push batches into one inbound channel concurrently. That
+    // channel's order is an *interleaving of subflows*, not the inner
+    // connection's order. Dispatching it to `workers` tasks by
+    // `shard % workers` let several tasks write the same TUN fd concurrently:
+    // even when the scheduler kept a flow on one subflow, a reconnect (or a
+    // stale cached index) changed its shard, so the tail of one writer's batch
+    // and the head of another's swapped places. QUIC's loss detector read the
+    // gap as loss, collapsed cwnd and backed off PTO — the "occasional
+    // 2 Mbit/s / zero" symptom on a perfectly healthy link.
+    //
+    // A **single consumer** removes the whole class of cross-worker
+    // interleaving: write order == arrival order. The other half of the
+    // guarantee (one inner flow stays on one subflow) comes from the scheduler;
+    // see `live_peers` / `classify` in transport.rs.
+    //
+    // This costs inbound AEAD parallelism, which is not the bottleneck: one
+    // x64 core does several Gbit/s of AEAD, and even a 1.3 GHz A53 with CE is
+    // far above the ~100 Mbit/s that hardware reaches. The outbound path
+    // (TUN -> net) still uses all `workers` for encryption; UDP is untouched.
+    let slots = if socket.is_tcp() { 1 } else { workers };
     let mut tasks = JoinSet::new();
-    let mut txs: Vec<mpsc::Sender<Vec<Buf>>> = Vec::with_capacity(workers);
-    let mut rxs: Vec<mpsc::Receiver<Vec<Buf>>> = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let (tx, rx) = mpsc::channel(CHANNEL_DEPTH / workers + 64);
+    let mut txs: Vec<mpsc::Sender<Vec<Buf>>> = Vec::with_capacity(slots);
+    let mut rxs: Vec<mpsc::Receiver<Vec<Buf>>> = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        let (tx, rx) = mpsc::channel(CHANNEL_DEPTH / slots + 64);
         txs.push(tx);
         rxs.push(rx);
     }
@@ -860,7 +885,7 @@ async fn net_to_tun(
         } else {
             max_datagram_size(cipher) + obfs::MAX_HEADER
         };
-        let pool = Arc::new(BufPool::new(buf_len, workers * 4, workers * 32));
+        let pool = Arc::new(BufPool::new(buf_len, slots * 4, slots * 32));
         tasks.spawn(async move {
         // Consecutive transient receive failures (see `is_transient_udp_error`):
         // warn once when a burst starts, then stay quiet until it clears.
@@ -892,7 +917,7 @@ async fn net_to_tun(
                 recv_failures = 0;
             }
             buf.set_len(n);
-            batch.push((shard % workers, buf));
+            batch.push((shard % slots, buf));
             // Top up without blocking. The future is dropped by the end of the
             // `let`, which releases the borrow of `b` — so `b` can be moved
             // into the batch (or returned to the pool) below.
@@ -903,7 +928,7 @@ async fn net_to_tun(
                 match ready {
                     Ok(Ok((n, _peer, shard))) => {
                         b.set_len(n);
-                        batch.push((shard % workers, b));
+                        batch.push((shard % slots, b));
                     }
                     // Timeout (`Err`) or a real error: drop `b` back to the
                     // pool and hand over whatever we got. A cancelled read
@@ -912,7 +937,7 @@ async fn net_to_tun(
                     Ok(Err(_)) | Err(_) => break,
                 }
             }
-            for (slot, group) in fan_out(workers, batch).into_iter().enumerate() {
+            for (slot, group) in fan_out(slots, batch).into_iter().enumerate() {
                 if group.is_empty() {
                     continue;
                 }
@@ -924,7 +949,7 @@ async fn net_to_tun(
         });
     }
 
-    for _ in 0..workers {
+    for _ in 0..slots {
     let mut rx = rxs.pop().expect("one receiver per worker");
     // Processor: de-obfuscate, decrypt, and write to TUN.
         let tun = Arc::clone(&tun);

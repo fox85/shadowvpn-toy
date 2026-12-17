@@ -193,12 +193,17 @@ impl Learned {
     fn lookup(&self, dst: IpAddr, flow: u32, now: Instant, ttl: Duration) -> Option<Route> {
         if let Some(entry) = self.clients.get(&dst) {
             if now.saturating_duration_since(entry.last_seen) <= ttl && !entry.peers.is_empty() {
-                let n = entry.peers.len();
-                let preferred = entry.peers[(flow % n as u32) as usize];
-                return Some(Route {
-                    peers: entry.peers.clone(),
-                    preferred,
-                });
+                // Canonical order, matching `live_peers()` in the transport:
+                // `learn()` appends after a reconnect and `unlearn()` removes
+                // with `retain`, so the history list's order drifts. The send
+                // path caches an index into the live subset — an unstable order
+                // would silently move a QUIC flow to another connection.
+                let mut peers = entry.peers.clone();
+                peers.sort_unstable();
+                peers.dedup();
+                let n = peers.len();
+                let preferred = peers[(flow % n as u32) as usize];
+                return Some(Route { peers, preferred });
             }
         }
         self.subnets

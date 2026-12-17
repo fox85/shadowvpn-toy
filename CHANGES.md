@@ -1,3 +1,76 @@
+## 修复 QUIC 偶发跌至 ~2 Mbit/s / 0：上轮点名的两条可疑路径（确认为同一条链）
+
+上轮留了两条待查路径：①入站 `shard % workers` 跨 worker 交错；②服务端
+live 列表顺序与客户端 slot 索引不严格一致。逐包追下来，**二者是同一条因果链的
+两端**，且都真实存在：
+
+```
+Learned.peers 顺序漂移
+  → live_peers 保持历史顺序、choose_tx 缓存的是该列表的下标
+  → 同一条 QUIC 流的回程包静默换到另一条子流
+  → 客户端入站 shard（子流索引）改变 → shard % workers 落到另一个 worker
+  → 两个 worker 并发写同一 TUN fd，一批的尾部与另一批的头部互换
+  → QUIC 判丢包、cwnd 坍缩、PTO 退避 → 偶发 2 Mbit/s / 0
+```
+
+### 根因 A：`live_peers` 返回的是不稳定顺序，`choose_tx` 缓存其下标
+
+`Learned::learn()` 在重连后 `push` 新 endpoint；`unlearn()` 用 `retain`
+删除死 endpoint；表满时 `remove(0)` + `push`，**整体前移一位**。
+`live_peers()` 原本只是 `filter().collect()`，完整保留这个漂移的顺序。
+而 `choose_tx` 把 `pick_subflow` 得到的 **idx（live 列表位置）** 缓存一整个
+epoch，缓存键只折入 `live.len()`：
+
+* 顺序变了但长度不变（一条死、一条新，或表满轮换）→ **缓存不失效**，
+  `live[idx]` 已是另一个 endpoint；
+* 于是已建立的 QUIC 流突然换子流，旧子流上排队的包与新子流的包交错。
+这正是「偶发」的来源：只在发生子流重连/漂移时触发，稳态完全正常，
+关标签页新建 connection 后又能恢复。
+
+**修正**
+* `live_peers()` 结果 **排序 + 去重**，下标成为稳定身份；`Learned::lookup`
+  返回的 `peers` 同样规范化，与发送侧一致。
+* 新增 `live_fingerprint()`（排序后的完整 endpoint 集合 FNV），折入
+  `choose_tx` 的缓存键替代仅 `live.len()`。集合**任何**变化都强制每流
+  重新决策一次，随后绑定继续保持；原有的 `idx >= live.len()` 检查保留作后盾。
+* `preferred` 现在从规范化列表取，与 `live` 下标体系对齐。
+
+### 根因 B：入站按 `shard % workers` 分派，多 worker 并发写同一 TUN
+
+TCP 载波下，多条子流各自的 `tcp_read_loop` 并发 `send(batch)` 到同一个
+inbound channel，所以 channel 顺序本就是**子流间的交错**，不是某条内层连接
+的顺序。再按 `shard % workers` 分给多个 processor，等于让多个 task 并发写
+同一个 TUN fd：只要 shard 漂移（根因 A），一批的尾与另一批的头就会换位。
+即使 A 修好，子流死亡必须换连接时仍会产生一次这样的交错。
+
+**修正（重构）**：`net_to_tun()` 对 TCP 载波把 `slots` 固定为 **1**，入站
+按到达顺序串行解密 + 写 TUN，从结构上消除整类跨 worker 交错。UDP 载波
+完全不动（`recv()` 天然全序，shard 分派是纯收益）；出站 TUN→net 仍用全部
+`workers` 做加密。单核 AEAD 在 x64 上数 Gbit/s，在已讨论的 ARM 小核上也
+远高于该硬件的隧道上限，所以这不是吞吐换稳定性。
+
+顺序保证现在由两条独立、都不依赖「子流永不变化」的性质构成：
+**发送侧**同一内层流稳定落在一条子流（钉住 + 规范化 live 集合）；
+**接收侧**写 TUN 顺序 == 到达顺序（单写入者）。
+
+### 未改动
+
+`DEFAULT_UNORDERED_ROTATE = 0`、`DEFAULT_ORDERED_ROTATE = 256`、
+对称 `classify()`、`SpinTable` 精确 per-flow 结构、spill 384/512、
+`TCP_NOTSENT_LOWAT`、`VERIFIED_STALLED_FRAME_TIMEOUT = 15s`、
+帧格式、padding、加密、`chnroute` 模式，一律不动。
+
+新增 2 个回归测试：live 集合顺序规范化且「长度不变内容变」指纹必变；
+指纹变化确实使缓存绑定失效（模拟一次重连前后同一 flow 的决策）。
+`transport.rs` 现 31 个测试。
+
+### 边界
+
+外层仍是 TCP 载波：真实丢包的队头阻塞、BBRv1 每 ~10 秒 `PROBE_RTT`
+不受调度器控制。本轮消除的是**最后一处我们自己制造的、只在重连/漂移时
+发作的额外乱序**——它与「偶发」「同链路 TCP 模式流畅」「关标签页恢复」
+三个观察全部吻合。
+
 ## 重构：QUIC 视频偶发跌速/归零（与 TCP 模式对比后的定位与修正）
 
 关键对照实验：**同一源地址的视频流，走内层 TCP 非常流畅，任意拖动进度条都能
