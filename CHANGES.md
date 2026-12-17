@@ -1,3 +1,70 @@
+## 重构：QUIC 视频偶发跌速/归零（与 TCP 模式对比后的定位与修正）
+
+关键对照实验：**同一源地址的视频流，走内层 TCP 非常流畅，任意拖动进度条都能
+快速缓冲；走 QUIC 仍偶发跌速、低速甚至 0**。链路、窗口、BBR、CPU 全部相同，
+所以差异只能来自我们对 `ordered=false`（内层 UDP/QUIC）这一路的调度，而不是
+链路或算力。
+
+### 根因 1：QUIC 仍在每 64 包轮转，内层 TCP 已钉住
+
+`DEFAULT_ORDERED_ROTATE = 256`（且用户按建议配了 `tcp_rotate_every: 0`）
+→ TCP 模式零乱序；`DEFAULT_UNORDERED_ROTATE = 64` → QUIC 每 64 包换子流。
+每条子流 cwnd/RTT/重传队列独立，所以**段边界必然是一次批量重排**：
+64 帧 ~90 KB ≈ 4.7 ms @150 Mbps，前一整段可能落后于后一整段到达。
+QUIC（RFC 9002，packet threshold 3 + time threshold）把这判为丢失 →
+cwnd 坍缩 + PTO 指数退避 → 跌到几 Mbps 或 0。关标签页新建 connection
+才重置 cwnd，与"换视频无效、关标签页才好"一致。
+
+轮转当初是为 4 MiB 窗口下 ~60 Mbps 的单窗口天花板引入的；**窗口升到
+32 MiB 后该天花板早已消失，收益归零，代价（边界乱序）却一直保留**。
+
+**修正**：`DEFAULT_UNORDERED_ROTATE: 64 → 0`，QUIC 与内层 TCP 一样钉住，
+零乱序。`pick_subflow` 无序分支在 `spin == 0` 时不再看 backlog/spill：
+迁移一条数据报流必然把旧子流上已排队的包重排，只在子流**死亡**时才动。
+新增 `RECOMMENDED_UNORDERED_ROTATE = 64` 保留 opt-in（仅当单子流
+`window / RTT` 真的是瓶颈时设 `udp_rotate_every`），原轮转行为与测试继续保留。
+
+多子流聚合能力不丢：不同 QUIC 连接仍按内层五元组 hash 分散到不同子流，
+`--subflows` 对并发连接（多标签页、多域名、下载+视频）照旧叠加。
+
+### 根因 2：`classify()` 是方向相关哈希，QUIC 的 ACK 被当成另一条流
+
+hash 覆盖 `src ++ dst ++ proto ++ srcport ++ dstport`，正反方向 5 元组
+完全不同 → QUIC 的 ACK（反方向）与它确认的数据落在不同子流。若 ACK 那条
+子流正在重传，ACK 被延迟，QUIC 会把**已送达**的包判为丢失，RTT/PTO 采样
+被系统性抬高。内层 TCP 对 ACK 延迟有 RACK/TLP/SACK 兜底，所以同样的问题
+在 TCP 模式下表现不出来——这正好解释了对比实验的差异。
+
+**修正（重构）**：`classify()` 把端点对规范化（地址、端口各自排序后吸收），
+正反方向得到同一 hash。于是 ACK 与数据共享子流选择，服务端
+`Learned::lookup` 的 preferred 也双向一致。IPv4/IPv6 两条分支都改，
+fallback 不变；并验证规范化**不会**把不同端口对的连接合并。
+
+### 配套
+
+* 钉住（`every == 0`）时跳过每包 `SpinTable::next()`，省掉一次分片锁与
+  HashMap 查找；epoch 本就恒定，计数无意义。
+* 两端启动横幅不再把 `udp_rotate_every: 0` 报成 warn，改为中性说明
+  `PINNED to one subflow (zero reordering, ceiling = window/RTT)`。
+* `tcp_rotate_every` 一动不动，用户现有配置继续生效。
+
+### 未改动
+
+`DEFAULT_ORDERED_ROTATE = 256`、spill 阈值 384/512、`TCP_NOTSENT_LOWAT`、
+`VERIFIED_STALLED_FRAME_TIMEOUT = 15s`、`SpinTable` 精确 per-flow 结构、
+帧格式、padding、加密、UDP 数据面、chnroute 模式，一律不动。
+
+新增 2 个回归测试：正反方向 hash 相同且不同连接不被合并；默认钉住下
+backlogs 逐包抖动 512 次也不迁移。`transport.rs` 现 29 个测试。
+
+### 边界
+
+外层仍是 TCP 载波，真实丢包的队头阻塞与 BBRv1 每 ~10 秒的 `PROBE_RTT`
+不受调度器控制。本轮消除的是**我们自己造成的、只作用于 QUIC 路径**的
+两类额外丢包判据。若仍偶发，下一条可疑路径是入站 `shard % workers`
+在段边界跨 worker 的交错，以及服务端 `live` 列表顺序与客户端 slot 索引
+不严格一致；这两项需要动入站分派，待实测确认后再改。
+
 ## 修复 QUIC 视频流仍会坍缩到 ~5 Mbit/s / 0（调度器状态串味 + 非原子决策）
 
 现象：epoch 级绑定、spill 阈值、零拷贝批量 I/O 都做完之后，QUIC 视频仍会

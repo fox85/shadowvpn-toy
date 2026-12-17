@@ -429,7 +429,15 @@ fn pick_subflow(backlogs: &[usize], hash: u32, spin: u32, ordered: bool) -> usiz
     // not evidence of a path failure. The caller caches this decision for a
     // whole epoch, so the fallback below runs at most once per 64 packets.
     let target = ((hash ^ spin) % n as u32) as usize;
-    if backlogs[target] != DEAD && backlogs[target] <= UNORDERED_SPILL_BACKLOG {
+    if spin == 0 {
+        // Pinned (the default): never migrate on queue depth. Moving a datagram
+        // flow off its subflow reorders everything already queued behind the
+        // old one, which QUIC reads as loss. Only a dead connection justifies
+        // the move, and that is already a loss event.
+        if backlogs[target] != DEAD {
+            return target;
+        }
+    } else if backlogs[target] != DEAD && backlogs[target] <= UNORDERED_SPILL_BACKLOG {
         return target;
     }
     (0..n)
@@ -476,7 +484,13 @@ fn pick_subflow(backlogs: &[usize], hash: u32, spin: u32, ordered: bool) -> usiz
 /// ceiling) — useful when `window / RTT` is already far above the target.
 /// Raise it if a specific path shows boundary reordering. Configurable per
 /// end as `udp_rotate_every` / `--udp-rotate-every`.
-pub const DEFAULT_UNORDERED_ROTATE: u32 = 64;
+pub const DEFAULT_UNORDERED_ROTATE: u32 = 0;
+
+/// Run length to use when a path *does* need a single QUIC flow to draw on
+/// several subflow windows (set `udp_rotate_every` to this). Kept as a named
+/// constant so the run-based scattering stays tested and opt-in-able, while
+/// the default is zero reordering.
+pub const RECOMMENDED_UNORDERED_ROTATE: u32 = 64;
 
 /// Legacy name for the unordered rotation default, kept as a public alias for
 /// downstream code that referenced the old constant. The scheduler reads the
@@ -845,10 +859,18 @@ fn shard_of(peer: &SocketAddr) -> usize {
 /// Classify an IP packet for subflow scheduling: hash its 5-tuple and say
 /// whether it needs ordered delivery.
 ///
-/// The hash covers addresses + protocol + ports, so it is stable for every
-/// packet of one inner connection. Ordered traffic is pinned to the subflow
-/// the hash selects; unordered traffic spreads across the healthy ones, using
-/// the same hash to keep the spread even.
+/// The hash is **direction-independent**: a connection's forward and reverse
+/// packets produce the same value. This matters for QUIC, whose ACKs travel in
+/// the opposite direction from the data they acknowledge. With a directional
+/// hash the ACKs were treated as a separate flow, landed on a different
+/// subflow, and could be held behind that subflow's own retransmission — the
+/// receiver then declared perfectly delivered packets lost. Canonicalising the
+/// endpoint pair (addresses and ports sorted) puts both directions on the same
+/// subflow choice and keeps QUIC's RTT/PTO estimate honest.
+///
+/// Ordered traffic is pinned to the subflow the hash selects; unordered
+/// traffic spreads across the healthy ones, using the same hash to keep the
+/// spread even.
 ///
 /// Non-TCP/UDP traffic (ICMP, SCTP, …) hashes on addresses + protocol only —
 /// still stable per flow. Anything unparseable hashes on the whole packet,
@@ -872,23 +894,56 @@ pub fn classify(packet: &[u8]) -> FlowHint {
     match packet.first().map(|b| b >> 4) {
         Some(4) if packet.len() >= 20 => {
             let proto = packet[9];
-            absorb(&packet[12..20]); // src ++ dst
+            // Canonicalise the endpoint pair so forward/reverse agree.
+            let a = &packet[12..16];
+            let b = &packet[16..20];
+            if a <= b {
+                absorb(a);
+                absorb(b);
+            } else {
+                absorb(b);
+                absorb(a);
+            }
             absorb(&[proto]);
             // Transport ports sit just past the IP header (IHL is in words).
             let ihl = ((packet[0] & 0x0f) as usize) * 4;
             if matches!(proto, 6 | 17) && packet.len() >= ihl + 4 {
-                absorb(&packet[ihl..ihl + 4]); // src port ++ dst port
+                let p = &packet[ihl..ihl + 2];
+                let q = &packet[ihl + 2..ihl + 4];
+                if p <= q {
+                    absorb(p);
+                    absorb(q);
+                } else {
+                    absorb(q);
+                    absorb(p);
+                }
             }
             ordered = proto == 6; // TCP (6) only; UDP (17) may be spread
         }
         Some(6) if packet.len() >= 40 => {
             let proto = packet[6];
-            absorb(&packet[8..40]); // src ++ dst
+            let a = &packet[8..24];
+            let b = &packet[24..40];
+            if a <= b {
+                absorb(a);
+                absorb(b);
+            } else {
+                absorb(b);
+                absorb(a);
+            }
             absorb(&[proto]);
             // Ignore extension headers: a given flow's header chain is stable,
             // so the hash stays stable even if the ports are misread.
             if matches!(proto, 6 | 17) && packet.len() >= 44 {
-                absorb(&packet[40..44]);
+                let p = &packet[40..42];
+                let q = &packet[42..44];
+                if p <= q {
+                    absorb(p);
+                    absorb(q);
+                } else {
+                    absorb(q);
+                    absorb(p);
+                }
             }
             ordered = proto == 6;
         }
@@ -1801,7 +1856,14 @@ impl TcpHub {
             self.opts.rotate_unordered,
             h.ordered,
         );
-        let run = rotation_epoch(self.spins.next(h.hash), every);
+        // With rotation disabled the epoch is constant; do not pay for a
+        // per-packet counter increment (and its shard lock) that cannot change
+        // the decision. Pinned QUIC flows take this path on every packet.
+        let run = if every == 0 {
+            0
+        } else {
+            rotation_epoch(self.spins.next(h.hash), every)
+        };
         // `run` is the clean rotation epoch used by `pick_subflow`. The cache
         // key additionally folds in the size of the live set: on a reconnect
         // it changes, forcing one fresh decision instead of a cached index
@@ -2084,7 +2146,11 @@ impl TcpClient {
             self.rotate_unordered,
             hint.ordered,
         );
-        let epoch = rotation_epoch(self.spins.next(hint.hash), every);
+        let epoch = if every == 0 {
+            0
+        } else {
+            rotation_epoch(self.spins.next(hint.hash), every)
+        };
         let outbound = self.outbound.read().await;
         // One decision per epoch, then every packet in the run reuses it.
         // See [`SpinTable`] for why per-packet recomputation is catastrophic
@@ -2552,16 +2618,21 @@ mod tests {
     #[test]
     fn rotation_epoch_defaults() {
         assert_eq!(DEFAULT_ORDERED_ROTATE, 256);
-        assert_eq!(DEFAULT_UNORDERED_ROTATE, 64);
+        // QUIC/video defaults to zero reordering; long runs are opt-in.
+        assert_eq!(DEFAULT_UNORDERED_ROTATE, 0);
+        assert_eq!(RECOMMENDED_UNORDERED_ROTATE, 64);
         assert_eq!(rotation_epoch(0, DEFAULT_ORDERED_ROTATE), 0);
         assert_eq!(rotation_epoch(255, DEFAULT_ORDERED_ROTATE), 0);
         assert_eq!(rotation_epoch(256, DEFAULT_ORDERED_ROTATE), 1);
         assert_eq!(rotation_epoch(10_000, DEFAULT_ORDERED_ROTATE), 39);
-        // A whole 64-packet run shares one epoch.
+        // `every == 0` is "never rotate", not "rotate every packet".
         assert_eq!(rotation_epoch(0, DEFAULT_UNORDERED_ROTATE), 0);
-        assert_eq!(rotation_epoch(63, DEFAULT_UNORDERED_ROTATE), 0);
-        assert_eq!(rotation_epoch(64, DEFAULT_UNORDERED_ROTATE), 1);
-        assert_eq!(rotation_epoch(128, DEFAULT_UNORDERED_ROTATE), 2);
+        assert_eq!(rotation_epoch(12345, DEFAULT_UNORDERED_ROTATE), 0);
+        // A whole 64-packet run shares one epoch when rotation is enabled.
+        assert_eq!(rotation_epoch(0, RECOMMENDED_UNORDERED_ROTATE), 0);
+        assert_eq!(rotation_epoch(63, RECOMMENDED_UNORDERED_ROTATE), 0);
+        assert_eq!(rotation_epoch(64, RECOMMENDED_UNORDERED_ROTATE), 1);
+        assert_eq!(rotation_epoch(128, RECOMMENDED_UNORDERED_ROTATE), 2);
     }
 
     /// An ordered flow changes subflow only when its epoch changes: several
@@ -2709,9 +2780,9 @@ mod tests {
     fn binding_survives_backlog_flapping_within_a_run() {
         let t = SpinTable::new();
         let hash = 0x9e37_79b9;
-        let epoch = rotation_epoch(0, DEFAULT_UNORDERED_ROTATE);
+        let epoch = 1; // rotation explicitly on: a run mid-transfer
         let mut chosen = Vec::new();
-        for pkt in 0..DEFAULT_UNORDERED_ROTATE {
+        for pkt in 0..RECOMMENDED_UNORDERED_ROTATE {
             // Alternate between "target congested" and "another one is", so
             // a per-packet `min_by_key` would return a different index each
             // time.
@@ -2761,17 +2832,21 @@ mod tests {
         assert!(live_peers(&peers, |_| false).is_empty());
     }
 
-    /// An unordered flow (QUIC / video) abandons a *stalled* subflow rather
-    /// than sitting out a whole RTT. This is the reactive counterpart to
-    /// pinning: healthy flows never move, congested ones do.
+    /// When rotation is explicitly enabled, an unordered flow abandons a
+    /// *stalled* subflow rather than sitting out a whole RTT. But with the
+    /// default pinning (`spin == 0`) it must NOT — any migration reorders the
+    /// datagrams already queued on the old subflow.
     #[test]
-    fn unordered_flow_spills_when_slow() {
+    fn unordered_flow_spills_only_when_rotation_is_on() {
         let backlogs = [0usize, 0, UNORDERED_SPILL_BACKLOG + 1, 0];
-        let idx = pick_subflow(&backlogs, 0, rotation_epoch(0, DEFAULT_UNORDERED_ROTATE), false);
-        assert_ne!(idx, 2, "fed the stalled subflow");
+        // (hash ^ spin) % 4 == 2, i.e. the stalled index is the target.
+        let idx = pick_subflow(&backlogs, 3, 1, false);
+        assert_ne!(idx, 2, "fed the stalled subflow while rotating");
+        let pinned = pick_subflow(&backlogs, 2, 0, false);
+        assert_eq!(pinned, 2, "pinned flow must not migrate on queueing");
     }
 
-    /// The core test for the throughput target: a QUIC flow must hold ONE
+    /// Opt-in run-based scattering: a QUIC flow must hold ONE
     /// subflow for a whole 64-packet run (so one worker writes it in order),
     /// then walk every subflow across runs (so all N windows add up). A
     /// 4-packet run reordered continuously; a permanently pinned flow used
@@ -2780,10 +2855,10 @@ mod tests {
     fn unordered_flow_rotates_in_long_in_order_runs() {
         let backlogs = [0usize, 0, 0, 0];
         let hash = 0x9e37_79b9;
-        let first = pick_subflow(&backlogs, hash, rotation_epoch(0, DEFAULT_UNORDERED_ROTATE), false);
+        let first = pick_subflow(&backlogs, hash, rotation_epoch(0, RECOMMENDED_UNORDERED_ROTATE), false);
         // Every packet inside one run stays on the same subflow.
-        for counter in 0..DEFAULT_UNORDERED_ROTATE {
-            let spin = rotation_epoch(counter, DEFAULT_UNORDERED_ROTATE);
+        for counter in 0..RECOMMENDED_UNORDERED_ROTATE {
+            let spin = rotation_epoch(counter, RECOMMENDED_UNORDERED_ROTATE);
             assert_eq!(spin, 0);
             assert_eq!(
                 pick_subflow(&backlogs, hash, spin, false),
@@ -2794,7 +2869,7 @@ mod tests {
         // Across runs it visits every subflow.
         let mut seen = std::collections::HashSet::new();
         for run in 0..8u32 {
-            let spin = rotation_epoch(run * DEFAULT_UNORDERED_ROTATE, DEFAULT_UNORDERED_ROTATE);
+            let spin = rotation_epoch(run * RECOMMENDED_UNORDERED_ROTATE, RECOMMENDED_UNORDERED_ROTATE);
             seen.insert(pick_subflow(&backlogs, hash, spin, false));
         }
         assert_eq!(seen.len(), backlogs.len(), "flow did not aggregate all subflows");
@@ -2821,6 +2896,63 @@ mod tests {
         }
     }
 
+    /// **Core regression for "QUIC video occasionally drops to 5 Mbit/s / 0
+    /// while an inner TCP stream to the same origin stays smooth"**:
+    /// forward and reverse packets of one connection must hash identically.
+    /// With a directional hash, QUIC ACKs were treated as a different flow and
+    /// could be held behind a different subflow's retransmission; QUIC then
+    /// declared delivered packets lost, collapsed cwnd and backed off its PTO.
+    #[test]
+    fn classify_is_direction_independent() {
+        // IPv4 / UDP, client 10.0.0.2:40000 -> 198.51.100.7:443
+        let mut fwd = vec![0x45u8, 0, 0, 40, 0, 0, 0, 0, 64, 17, 0, 0];
+        fwd.extend_from_slice(&[10, 0, 0, 2]);
+        fwd.extend_from_slice(&[198, 51, 100, 7]);
+        fwd.extend_from_slice(&[0x9c, 0x40, 0x01, 0xbb]); // 40000, 443
+        fwd.resize(40, 0);
+        // Reverse direction: addresses and ports swapped.
+        let mut rev = vec![0x45u8, 0, 0, 40, 0, 0, 0, 0, 64, 17, 0, 0];
+        rev.extend_from_slice(&[198, 51, 100, 7]);
+        rev.extend_from_slice(&[10, 0, 0, 2]);
+        rev.extend_from_slice(&[0x01, 0xbb, 0x9c, 0x40]);
+        rev.resize(40, 0);
+
+        let a = classify(&fwd);
+        let b = classify(&rev);
+        assert_eq!(a.hash, b.hash, "ACKs and data must share a subflow choice");
+        assert_eq!(a.ordered, b.ordered);
+        assert!(!a.ordered);
+
+        // Canonicalising must NOT merge genuinely different connections.
+        let mut other = fwd.clone();
+        other[20..22].copy_from_slice(&[0x9c, 0x41]); // port 40001
+        assert_ne!(classify(&other).hash, a.hash);
+    }
+
+    /// With the default pinning, a QUIC flow stays on ONE subflow even while
+    /// local queue depths flap around the spill threshold every packet. That
+    /// is exactly what the inner-TCP path does, and it is why TCP-in-TCP stays
+    /// smooth while UDP-in-TCP used to collapse.
+    #[test]
+    fn pinned_unordered_flow_never_migrates_on_backlog_flapping() {
+        let hash = 0x9e37_79b9;
+        let spin = rotation_epoch(0, DEFAULT_UNORDERED_ROTATE);
+        assert_eq!(spin, 0);
+        let first = pick_subflow(&[0usize; 4], hash, spin, false);
+        for pkt in 0..512u32 {
+            let backlogs: Vec<usize> = if pkt % 2 == 0 {
+                vec![UNORDERED_SPILL_BACKLOG + 1, 0, 3, 0]
+            } else {
+                vec![0, UNORDERED_SPILL_BACKLOG + 1, 1, 0]
+            };
+            assert_eq!(
+                pick_subflow(&backlogs, hash, spin, false),
+                first,
+                "QUIC flow migrated at packet {pkt} (would reorder the stream)"
+            );
+        }
+    }
+
     /// Operators can still opt into run-based scattering on paths where a
     /// stall is more damaging than reordering.
     #[test]
@@ -2837,8 +2969,8 @@ mod tests {
     #[test]
     fn ordered_flow_spills_when_backed_up() {
         let backlogs = [0usize, 0, ORDERED_SPILL_BACKLOG + 1, 0];
-        let epoch = rotation_epoch(0, TCP_ROTATE_EVERY);
-        let idx = pick_subflow(&backlogs, 0, epoch, true);
+        // (hash ^ spin) % 4 == 2, the congested index, with rotation on.
+        let idx = pick_subflow(&backlogs, 3, 1, true);
         assert_ne!(idx, 2, "stayed on the congested subflow");
     }
 

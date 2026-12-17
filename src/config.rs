@@ -275,11 +275,13 @@ pub struct FileConfig {
     pub tcp_rotate_every: Option<u32>,
 
     /// Packets per in-order run for unordered (inner UDP / QUIC / video)
-    /// flows. Default 64: one stream walks every subflow, so it aggregates
-    /// all their congestion windows, while each 64-packet run stays on one
-    /// subflow (one shard, one worker, strict order). `0` pins the stream to
-    /// a single subflow — zero reordering but a single-window ceiling.
-    /// Values below 16 reorder continuously and make QUIC collapse its cwnd.
+    /// flows. Default `0`: pin each flow to one subflow for **zero
+    /// reordering** — the behaviour that keeps QUIC video smooth when
+    /// `window / RTT` already exceeds the target. Set to 64 (or larger) only
+    /// when a single subflow's window is the limiter: one stream then walks
+    /// every subflow so their windows add up, at the cost of one bulk
+    /// reorder per run boundary. Values below 16 reorder continuously and
+    /// make QUIC collapse its cwnd.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub udp_rotate_every: Option<u32>,
 
@@ -662,8 +664,9 @@ pub struct ServerArgs {
     pub tcp_rotate_every: Option<u32>,
 
     /// Packets per in-order run for unordered (QUIC / video / UDP) flows
-    /// (default 64). One stream walks every subflow so their windows add up;
-    /// 0 pins it to one subflow, values below 16 reorder too frequently.
+    /// (default 0 = pin, zero reordering). Set 64+ only when a single
+    /// subflow's `window / RTT` is the limiter; values below 16 reorder
+    /// too frequently and make QUIC collapse its cwnd.
     #[arg(long = "udp-rotate-every", value_name = "N")]
     pub udp_rotate_every: Option<u32>,
 
@@ -788,8 +791,9 @@ pub struct ClientArgs {
     pub tcp_rotate_every: Option<u32>,
 
     /// Packets per in-order run for unordered (QUIC / video / UDP) flows
-    /// (default 64). One stream walks every subflow so their windows add up;
-    /// 0 pins it to one subflow, values below 16 reorder too frequently.
+    /// (default 0 = pin, zero reordering). Set 64+ only when a single
+    /// subflow's `window / RTT` is the limiter; values below 16 reorder
+    /// too frequently and make QUIC collapse its cwnd.
     #[arg(long = "udp-rotate-every", value_name = "N")]
     pub udp_rotate_every: Option<u32>,
 

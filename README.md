@@ -70,74 +70,78 @@ With 4 subflows and 4 MiB buffers, aggregate throughput scales roughly with
 `N` until the link or the CPU saturates. Keepalives go out on every subflow so
 none of them expires from idleness.
 
-### Inner TCP vs inner UDP — and how one QUIC stream uses all subflows
+### Inner TCP vs inner UDP — why QUIC is pinned by default
 
 A single TCP connection stalls as a unit: lose one segment and everything
-behind it waits for the retransmit. Multiple subflows exist to make that stall
-cheap, but **one connection's throughput is also capped by `window / RTT`**.
-If a single inner flow is pinned to one subflow, the other `N-1` connections
-sit idle apart from keepalives — the flow gets exactly one congestion window
-and adding subflows changes nothing. That is the ~60 Mbit/s plateau on a fast
-link.
+behind it waits for the retransmit. Parallel subflows make that stall cheap,
+but **one connection's throughput is also capped by `window / RTT`**. With the
+4 MiB default that ceiling is ~500 Mbit/s at 66 ms RTT; with 32 MiB it is
+several Gbit/s, so on most paths the window is no longer the limiter.
 
-So the two inner protocols get different treatment:
+Both inner protocols are therefore **pinned to one subflow by default**. That
+gives zero reordering: a whole flow goes down one connection → one shard →
+one inbound worker, so datagram order is preserved exactly. Different flows
+still spread across subflows by their inner-5-tuple hash, so `--subflows N`
+keeps its aggregate benefit for concurrent connections (several tabs, several
+origins, a download plus a video).
 
 | Inner protocol | Placement (default) | Why |
 | --- | --- | --- |
-| **TCP** | 256-packet runs across subflows (`tcp_rotate_every`; `0` = pin to one) | A whole run stays on one subflow so the byte stream is never reordered inside the run, while runs spread over all subflows so `subflows=N` actually aggregates. `0` = strict pinning (old behaviour). |
-| **UDP / QUIC / video** | walks **every** subflow in 64-packet in-order runs (`udp_rotate_every: 64`) | One stream draws on `N` congestion windows, so its ceiling is `N x window / RTT`. All 64 frames of a run go down one subflow → one shard → one inbound worker, so the run is strictly ordered; only the boundary between runs can interleave. |
+| **UDP / QUIC / video** | pinned to one subflow (`udp_rotate_every: 0`) | QUIC's RFC 9002 loss detection treats a 3-packet reorder or a time-threshold delay as loss. Any migration of a datagram flow reorders everything already queued on the old subflow, collapsing cwnd and backing off PTO — a short network wobble becomes a long stall. Zero reordering is worth more than extra windows when `window / RTT` already clears the target. |
+| **TCP** | 256-packet runs across subflows (`tcp_rotate_every`; `0` = pin to one) | A whole run stays on one subflow so the byte stream is never reordered inside the run, while runs spread over all subflows so `subflows=N` aggregates. Inner TCP has RACK/TLP/SACK and recovers from a bulk reorder far better than QUIC. |
 
-**Why the run is long.** An earlier build rotated every 4 packets. Each
-subflow has its own cwnd, RTT and retransmit queue, and inbound frames are
-dispatched to workers by subflow index, so several workers wrote the same TUN
-concurrently — continuous reordering, landing right on QUIC's 3-packet loss
-threshold. cwnd collapsed and the video stuttered. Strict pinning (`0`) fixed
-the reordering but also removed the multipath gain entirely. 64 x 1400-byte
-frames is ~90 KB ≈ 4.7 ms at 150 Mbit/s: one bulk reorder per run instead of
-one every four packets, which QUIC's RFC 9002 loss detection (packet threshold
-3 **plus a time threshold**) treats as ordinary reordering.
+**Why QUIC used to rotate, and why that was the wrong trade here.** An earlier
+build pinned QUIC, then switched to 64-packet runs to lift a ~60 Mbit/s
+plateau seen with 4 MiB windows. Once the window was raised to 32 MiB the
+single-window ceiling disappeared, but the **run boundary** remained: every
+64 packets (~90 KB ≈ 4.7 ms at 150 Mbit/s) one whole batch could arrive behind
+the next batch. Each subflow has its own cwnd, RTT and retransmit queue, so
+that boundary is a bulk reorder; QUIC read it as sustained loss and the video
+occasionally dropped to a few Mbit/s or zero, while an inner TCP stream to the
+same origin stayed perfectly smooth. The comparison isolated the cause: the
+difference was not the link, the window, BBR or the CPU, but our own scheduler
+reordering one protocol and not the other.
 
-Different flows still spread across subflows by their inner 5-tuple hash, so
-`--subflows` keeps its aggregate benefit.
+**Direction-independent classification.** `classify()` canonicalises the
+endpoint pair (addresses and ports sorted), so a connection's forward and
+reverse packets produce the same hash. QUIC ACKs travel in the opposite
+direction from the data they acknowledge; with a directional hash they were
+treated as a separate flow, landed on a different subflow, and could be held
+behind that subflow's own retransmission. The receiver then declared perfectly
+delivered packets lost. Both directions now share one subflow choice.
 
-**One decision per run.** The scheduler caches the chosen subflow for the
-whole rotation epoch (64 packets) and reuses it for every packet; only a dead
-connection forces a single re-decision. It does **not** re-run
-`min_by_key(backlogs)` per packet. This matters more than it sounds: queue
-depth in our own outbound channel fluctuates around the spill threshold on
-every packet at high rate. Recomputing per packet made one QUIC flow hop
-between subflows continuously — QUIC's loss detector read that as sustained
-loss, cwnd collapsed, and it never climbed back because the reordering never
-stopped. The visible symptom was: after one network wobble the stream sat at
-~20 Mbit/s; playing another video in the same tab did not help (a tab reuses
-one QUIC connection, i.e. the same inner 5-tuple and the same flow hash), but
-closing and reopening the tab did (new connection, new source port, new hash).
+**One decision per flow.** The scheduler caches the chosen subflow for the
+whole rotation epoch and reuses it for every packet; only a dead connection
+forces a single re-decision. It does **not** re-run `min_by_key(backlogs)` per
+packet. Queue depth in our own outbound channel fluctuates around the spill
+threshold on every packet at high rate; recomputing per packet made one QUIC
+flow hop between subflows continuously, which its loss detector read as
+sustained loss. Pinned flows never consult queue depth at all.
 
 **State is per-flow, not per-slot.** The scheduler table is sharded (for lock
 cost) but keyed by the **full** inner-5-tuple hash, so two flows landing in the
-same shard never share a packet counter or a cached subflow decision. An earlier
-`hash % 64` array shared both: `classify()` uses FNV-1a, whose low bits are
-weak for a browser's several HTTP/3 connections (same IP, nearby ports), so
-collisions were common. Colliding flows rotated faster than configured and
-wiped each other's epoch bindings mid-run — the same sustained-reordering
-collapse as above, but intermittent and dependent on how many tabs were open.
+same shard never share a packet counter or a cached decision. An earlier
+`hash % 64` array shared both: FNV-1a's low bits are weak for a browser's
+several HTTP/3 connections (same IP, nearby ports), so collisions were common,
+flows rotated faster than configured and wiped each other's bindings mid-run.
 The whole check-reset-decide sequence also now runs under one lock, because
 several workers send packets of the same connection concurrently.
 
-Stall protection is therefore deliberately coarse: the backlog threshold is
-`384` of the `512`-frame channel (~75% full), i.e. a genuine near-saturation,
-not a normal burst; and the server filters its learned peer list down to
-endpoints with a live writer before choosing, so a reconnect cannot leave
-packets aimed at a dead connection.
+Stall protection is deliberately coarse for the opt-in rotation path: the
+backlog threshold is `384` of the `512`-frame channel (~75% full), i.e. a
+genuine near-saturation; and the server filters its learned peer list down to
+endpoints with a live writer, so a reconnect cannot leave packets aimed at a
+dead connection.
 
-`udp_rotate_every: 0` restores strict pinning — useful only when a single
-subflow's `window / RTT` already exceeds the target. Values below 16 are
-harmful (see above) and the startup banner warns about them. The banner also
-prints the effective subflow count:
+`udp_rotate_every: 64` (or larger) opts a single QUIC flow back into using
+every subflow's window — only worth it when `window / RTT` is genuinely the
+limiter, and it reintroduces one bulk reorder per run boundary. Values below
+16 are harmful and the banner warns about them. The banner prints the
+effective placement:
 
 ```
-TCP subflows   : 4 (aggregate ~4x one connection's window)
-QUIC / video   : aggregate 4 subflows, 64 packets per in-order run
+TCP subflows   : 4 (4x windows for several concurrent flows)
+QUIC / video   : PINNED to one subflow (zero reordering, ceiling = window/RTT)
 ```
 
 `tcp_rotate_every` controls the same knob for inner TCP and is independent.
@@ -512,7 +516,7 @@ supplied.
 | `accept_routes` | `--accept-routes` | client: install subnet routes pushed by the server            | no       | `false`              |
 | `approve_routes` | `--approve-routes` | server: allowlist of CIDRs approving advertised routes       | no       | none                 |
 | `auto_approve_routes` | `--auto-approve-routes` | server: approve every advertised route              | no       | `false`              |
-| `udp_rotate_every` | `--udp-rotate-every` | TCP carrier: packets per **in-order run** for a single QUIC / video / UDP flow; `0` pins it to one subflow | no | `64` |
+| `udp_rotate_every` | `--udp-rotate-every` | TCP carrier: packets per **in-order run** for a single QUIC / video / UDP flow; `0` pins it (default, zero reordering); `64` opts into aggregating every subflow window | no | `0` |
 
 On the **server** the `server` field is the UDP bind/listen address; on the
 **client** it is the remote server address to connect to. Both binaries accept

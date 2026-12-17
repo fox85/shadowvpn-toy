@@ -1390,9 +1390,9 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
             );
         }
         if cfg.udp_rotate_every == 0 {
-            warn!(
-                "  QUIC / video  : PINNED to ONE subflow per client — a single \
-                 stream is capped at window/RTT. Set udp_rotate_every: 64."
+            info!(
+                "  QUIC / video  : PINNED to one subflow per client (zero \
+                 reordering, ceiling = window/RTT)"
             );
         } else if cfg.udp_rotate_every < 16 {
             warn!(

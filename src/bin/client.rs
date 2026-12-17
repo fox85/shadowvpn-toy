@@ -149,19 +149,18 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
                 cfg.tcp_rotate_every
             );
         }
-        // A single QUIC stream can only reach high rates if it draws on every
-        // subflow's window, so print the effective multiplier rather than make
-        // people infer it from `subflows` + `udp_rotate_every`.
+        // Each subflow has its own congestion window. With the default
+        // pinning a single flow uses one of them and several concurrent flows
+        // spread over all of them, so print the aggregate for that case rather
+        // than make people infer it from `subflows` + `udp_rotate_every`.
         info!(
-            "TCP subflows   : {} (aggregate ~{}x one connection's window)",
+            "TCP subflows   : {} ({}x windows for several concurrent flows)",
             cfg.subflows, cfg.subflows
         );
         if cfg.udp_rotate_every == 0 {
-            warn!(
-                "QUIC / video   : PINNED to ONE subflow — single-stream throughput \
-                 is capped at window/RTT and the other {} subflows stay idle. \
-                 Set udp_rotate_every: 64 to aggregate them.",
-                cfg.subflows.saturating_sub(1)
+            info!(
+                "QUIC / video   : PINNED to one subflow (zero reordering, \
+                 ceiling = window/RTT)"
             );
         } else if cfg.udp_rotate_every < 16 {
             warn!(
