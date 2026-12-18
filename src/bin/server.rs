@@ -1412,6 +1412,16 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
                 cfg.udp_rotate_every
             );
         }
+        let dl = shadowvpn::transport::udp_frame_deadline_ms();
+        if dl == 0 {
+            info!("  datagram age  : unlimited (fully reliable TCP carrier)");
+        } else {
+            info!(
+                "  datagram age  : {} ms max — stale QUIC frames are dropped, \
+                 not delivered late",
+                dl
+            );
+        }
         if cfg.nat {
             // NAT mode can't tell "two connections from one client" from "two
             // clients", so a multi-subflow client would get two internal IPs.

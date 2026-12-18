@@ -174,6 +174,16 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
                 cfg.subflows, cfg.udp_rotate_every
             );
         }
+        let dl = shadowvpn::transport::udp_frame_deadline_ms();
+        if dl == 0 {
+            info!("datagram age   : unlimited (fully reliable TCP carrier)");
+        } else {
+            info!(
+                "datagram age   : {} ms max — stale QUIC frames are dropped, not \
+                 delivered late",
+                dl
+            );
+        }
     }
     if cfg.cipher.is_none() {
         // Loud on purpose: `cipher=none` sends IP packets in the clear, and that

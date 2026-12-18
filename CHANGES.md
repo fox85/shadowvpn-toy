@@ -1,3 +1,70 @@
+## 换方向重构：从「保证送达」改为「保证时效」
+
+按要求先回退到「两条可疑路径修复」那一版（live 集合规范化 + 入站单写入者，
+336139 bytes），撤销其后全部子流槽位声明工作；然后**不再沿着子流调度 /
+缓存 / 编号对齐 / 乱序**这条线继续，改用一条相反的思路。
+
+### 为什么原方向走不通
+
+此前所有轮次的共同前提是：QUIC 的每个包都要**送到、按序、落在正确的
+子流上**。于是每次出现坍缩，就再找一处「我们自己制造的乱序」并修掉。
+但 QUIC 的恢复机制对这个前提并不领情：
+
+| 事件 | QUIC 的反应 |
+|---|---|
+| 干净丢一个包 | 快速重传，cwnd 小幅回退，一个 RTT 内恢复 |
+| 延迟尖峰 + 随后一大坨迟到包 | PTO 指数退避、persistent congestion，跌到几百 kbps 且长时间不爬回 |
+
+外层 TCP 的可靠性**必然**制造第二种形状：丢一个外层段 → 一个 RTT 的空档 →
+重传完成后，积压的出站队列作为一整块**陈旧** QUIC 数据集中上线。之前所有
+保序/对齐工作，只是把这块陈旧数据更完整、更整齐地交给了 QUIC —— 等于把
+TCP 的重传延迟原封不动放大给内层拥塞控制。越修越"正确"，也越修越容易触发
+QUIC 最重的那条恢复路径。
+
+### 新机制：帧级 deadline（有界丢弃）
+
+**核心**：把 UDP-in-TCP 从「可靠有序」语义改成「有 deadline 的数据报」语义。
+迟到的数据报**不再送达**，QUIC 看到的是干净丢包，走它原生的轻量恢复。
+
+* `Buf` 增加 `deadline: Option<Instant>` 元数据（池化复用时清零），新增
+  `set_deadline` / `clear_deadline` / `deadline_expired`。**所有
+  `mpsc::Sender<Buf>` 签名不变**，帧格式、子流数量、调度器、加密全部不动。
+* 两个数据面入口 `Transport::send_buf_hint` / `send_buf_to_hint` 的 TCP 分支
+  调用 `stamp_deadline()`：仅当 `hint = Some(FlowHint { ordered: false })` 时
+  盖一个 250 ms 的截止时刻。控制路径（`send_hint` / `queue` / `send_all`）与
+  内层 TCP 帧**一律不盖**，保持原有完全可靠语义；UDP 载波不经过这里，一字节
+  未动。
+* `tcp_write_loop` 在 `append_frame` 之前检查 deadline，过期帧直接不写入
+  `out`（同一批里其余帧照常合并成一次 write(2)），累计每 1024 个打一条
+  info。**这是唯一能拦住陈旧帧的位置**：字节一旦交给内核，TCP 保证它们
+  最终必达，重传后就只能"迟到"而不能"不到"。
+
+两端各跑自己的 writer，所以**去程和回程天然对称覆盖**，无需协商、无需新
+控制帧、无需两端编号一致，也不依赖任何子流状态是否正确。
+
+### 可观测 / 可回退
+
+* 启动横幅新增 `datagram age : 250 ms max — stale QUIC frames are dropped,
+  not delivered late`；运行时出现 `tcp: dropped N stale datagram frame(s)`
+  说明机制确实在替 QUIC 挡掉迟到块。
+* `shadowvpn::transport::set_udp_frame_deadline_ms(ms)` 可进程级调整，
+  `0` 完全关闭（退回纯可靠语义）。默认 `DEFAULT_UDP_FRAME_DEADLINE_MS = 250`。
+
+### 代价与边界，说清楚
+
+* 稳态不丢包：deadline 只在出站队列**真的积压**时才咬到，正常播放期间
+  队列接近空。
+* 对不带自己重传的普通 UDP 应用（DNS、部分游戏），一次外层 stall 会变成真实
+  丢包而非延迟；这是"时效优先"的固有取舍，可用 `set_udp_frame_deadline_ms(0)`
+  关闭。QUIC 自带重传，正是这个机制的目标流量。
+* 外层 TCP 的队头阻塞本身没有消失：本轮改变的是**它向内层呈现的形状**
+  （干净丢包而非延迟尖峰 + 迟到块），不是消除它。BBRv1 每 ~10 秒的
+  `PROBE_RTT` 短促下探仍在，但那是秒级可自愈的。
+
+新增 4 个测试：池化复用不带入旧 deadline、deadline 过期与清除、只给
+unordered 数据帧盖章（含 0 关闭）、全局设置读写。`bufpool.rs` 6 个、
+`transport.rs` 33 个测试。
+
 ## 修复 QUIC 偶发跌至 ~2 Mbit/s / 0：上轮点名的两条可疑路径（确认为同一条链）
 
 上轮留了两条待查路径：①入站 `shard % workers` 跨 worker 交错；②服务端
