@@ -122,24 +122,15 @@ a total order. Outbound encryption still uses all workers. On x64 one core's
 AEAD throughput is several Gbit/s, and on the small ARM parts discussed here
 it is still far above the tunnel's ceiling, so this is not a throughput trade.
 
-**Both ends agree on the subflow numbering.** The client numbers its TCP
-connections `0..subflows` and `choose_slot` uses that as the index space; the
-server only sees unrelated source ports. Declaring the slot on each connection
-(a small control frame, re-sent every keepalive tick) lets the server order its
-learned peers by the **client's** numbering rather than guessing from ephemeral
-port order. That guess was the last source of collapses: ports increase on a
-fresh connection so the two orders agreed by luck, but a reconnect with a
-lower port permuted the server's list. The server then chose a *different*
-connection for a flow's reverse direction than the client chose for its forward
-direction — QUIC data and the ACKs acknowledging it were split onto two TCP
-connections with independent RTT and retransmit queues. QUIC's RTT/PTO
-estimate became meaningless, its loss detector declared good packets lost, and
-the stream fell to a few hundred kbit/s until the connection was destroyed.
-
-The live subset keeps that declared order, and its fingerprint (not merely its
-length) is folded into `choose_tx`'s cache key, so any reconnect forces exactly
-one fresh decision per flow. This closes the case where one connection dies and
-its replacement appears **without changing the count**.
+**The live endpoint set is canonically ordered.** The server's learned peer
+list is a *history*: learning appends after a reconnect, unlearning removes
+with `retain`, and a full table rotates entries. `choose_tx` caches an index
+into the live subset for a whole epoch, so an unstable order made the same
+index point at a different endpoint mid-flow — silently moving a QUIC flow to
+another connection. The live set is now sorted and deduplicated, and its
+fingerprint (not merely its length) is folded into the cache key, so any
+reconnect forces exactly one fresh decision. This closes the case where one
+connection dies and its replacement appears **without changing the count**.
 
 **One decision per flow.** The scheduler caches the chosen subflow for the
 whole rotation epoch and reuses it for every packet; only a dead connection

@@ -78,28 +78,6 @@ const TYPE_NAME_ADVERT: u8 = 0x05;
 /// Type byte of a server→client [`PeerPush`].
 const TYPE_PEER_PUSH: u8 = 0x06;
 
-/// Type byte of a client→server subflow-slot declaration.
-///
-/// The client numbers its parallel TCP connections `0..subflows` and the
-/// server sees them as unrelated `SocketAddr`s (different source ports). The
-/// server must know which peer is which slot, otherwise its `flow % n` choice
-/// for a flow's **reverse** direction can land on a different connection than
-/// the client's choice for the forward direction. For QUIC that separates data
-/// from the ACKs that acknowledge it, which corrupts RTT/PTO estimation.
-const TYPE_SUBFLOW_SLOT: u8 = 0x07;
-
-/// Exact length of a [`Control::SubflowSlot`] payload.
-pub const SUBFLOW_SLOT_LEN: usize = 4;
-
-/// Encode a client→server subflow-slot declaration.
-///
-/// Sent once per keepalive tick **on the connection it describes**, so the
-/// server can bind the declaring peer address to the client's slot index.
-pub fn subflow_slot_payload(slot: usize) -> Vec<u8> {
-    let idx = (slot.min(u16::MAX as usize)) as u16;
-    vec![CONTROL_MARKER, TYPE_SUBFLOW_SLOT, idx as u8, (idx >> 8) as u8]
-}
-
 /// Exact length of an [`AssignReq`] payload. Not 1 or 5: those stay keepalives.
 pub const ASSIGN_REQ_LEN: usize = 39;
 
@@ -166,8 +144,6 @@ pub enum Control {
     NameAdvert(NameAdvert),
     /// A server→client push of the current peer name → address map.
     PeerPush(PeerPush),
-    /// Client→server: "this TCP connection is subflow number `n`".
-    SubflowSlot(u16),
 }
 
 /// Client→server: "my hostname is `name`; here are my tunnel addresses".
@@ -569,12 +545,6 @@ pub fn parse_control(payload: &[u8]) -> Option<Control> {
             rest.is_empty()
                 .then_some(Control::PeerPush(PeerPush { peers }))
         }
-        TYPE_SUBFLOW_SLOT => {
-            if payload.len() != SUBFLOW_SLOT_LEN {
-                return None;
-            }
-            Some(Control::SubflowSlot(u16::from_le_bytes([payload[2], payload[3]])))
-        }
         TYPE_ASSIGN => {
             if payload.len() != ASSIGN_LEN {
                 return None;
@@ -916,25 +886,6 @@ mod tests {
 
     fn peer(port: u16) -> SocketAddr {
         format!("192.0.2.1:{port}").parse().unwrap()
-    }
-
-    /// A subflow-slot declaration must round-trip through the control codec,
-    /// and must not be mistaken for one of the length-dispatched keepalives.
-    #[test]
-    fn subflow_slot_roundtrip() {
-        for slot in [0usize, 1, 3, 15, 255, 256, 65535] {
-            let payload = subflow_slot_payload(slot);
-            assert_eq!(payload.len(), SUBFLOW_SLOT_LEN);
-            assert!(is_control(&payload));
-            assert_eq!(
-                parse_control(&payload),
-                Some(Control::SubflowSlot(slot.min(u16::MAX as usize) as u16))
-            );
-        }
-        // A truncated or oversized declaration is dropped, not misparsed.
-        let mut bad = subflow_slot_payload(2);
-        bad.push(0);
-        assert_eq!(parse_control(&bad), None);
     }
 
     #[test]

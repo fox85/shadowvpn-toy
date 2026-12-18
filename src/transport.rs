@@ -995,31 +995,24 @@ fn backlog(slot: Option<&mpsc::Sender<Buf>>) -> usize {
 /// send a packet into a dead slot. `TcpHub::outbound` is the authority on
 /// what is actually alive right now.
 ///
-/// The result keeps the input order, which `Learned::lookup` has already
-/// canonicalised by the client-declared subflow slot. `choose_tx` caches an
-/// index into this list for a whole rotation epoch, so that index must be the
-/// same numbering the client uses.
+/// The result is **canonically ordered** (sorted, deduplicated), because
+/// `choose_tx` caches an index into this list for a whole rotation epoch and
+/// the history list's order drifts as endpoints are learned and unlearned.
 fn live_peers<F>(peers: &[SocketAddr], is_live: F) -> Vec<SocketAddr>
 where
     F: Fn(&SocketAddr) -> bool,
 {
-    // **Keep the caller's order — do NOT sort by address here.**
-    //
-    // `Learned::lookup` now returns peers ordered by the *client-declared
-    // subflow slot index* (see `Control::SubflowSlot`), which is exactly the
-    // `0..subflows` numbering the client's `choose_slot` uses. Sorting by
-    // `SocketAddr` (i.e. by ephemeral source port) was the bug: the client
-    // dials its subflows in order and the OS usually hands out increasing
-    // ports, so the two orders agree on a fresh connection — but after a
-    // reconnect the new port can be lower than the surviving ones, silently
-    // permuting the list. `choose_tx` then picked a *different* connection for
-    // a flow's reverse direction than the client picked for its forward
-    // direction, separating QUIC data from its ACKs.
-    //
-    // Stability is now supplied upstream: slot indices are explicit, a
-    // reconnect re-announces the same slot for the new peer, and
-    // `live_fingerprint` still detects any change in the set.
-    let live: Vec<SocketAddr> = peers.iter().filter(|p| is_live(*p)).copied().collect();
+    let mut live: Vec<SocketAddr> = peers.iter().filter(|p| is_live(*p)).copied().collect();
+    // **Canonical order is required for correctness, not just tidiness.**
+    // `Learned.peers` is a history list: `learn()` appends a new endpoint after
+    // a reconnect, `unlearn()` removes a dead one with `retain`, and once the
+    // table is full it does `remove(0)` + `push`. So the *same index* can point
+    // at a different endpoint over time. `choose_tx` caches a subflow index for
+    // a whole rotation epoch; with an unstable list that index silently moved a
+    // live QUIC flow onto another connection, which reordered everything already
+    // in flight on the old one. Sorting makes the index a stable identity.
+    live.sort_unstable();
+    live.dedup();
     live
 }
 
@@ -2281,38 +2274,6 @@ impl TcpClient {
     /// Used for keepalives and control traffic: each subflow must prove itself
     /// alive independently, or the server would expire the ones carrying no
     /// data and the tunnel would silently shrink to a single path.
-    /// Send a control frame on **one specific subflow**, bypassing flow
-    /// scheduling.
-    ///
-    /// Used for the subflow-slot declaration: the server needs to know which
-    /// connection is slot `idx`, and a declaration must travel on the very
-    /// connection it describes. Control messages are rare, so one pooled copy
-    /// is fine.
-    async fn send_slot_declaration(&self, wire: &[u8], idx: usize) -> std::io::Result<()> {
-        // Clone the sender and drop the read guard **before** awaiting: a
-        // `RwLockReadGuard` held across an await makes the future non-Send on
-        // some targets, and this method is called from a spawned keepalive task.
-        let tx = {
-            let outbound = self.outbound.read().await;
-            match outbound.get(idx) {
-                Some(Some(tx)) => tx.clone(),
-                _ => return Ok(()), // subflow down; the next tick retries
-            }
-        };
-        let mut buf = self.pool.take();
-        if wire.len() > buf.capacity() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "subflow declaration exceeds the TCP frame limit",
-            ));
-        }
-        buf.as_mut_slice()[..wire.len()].copy_from_slice(wire);
-        buf.set_len(wire.len());
-        tx.send(buf)
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "subflow writer gone"))
-    }
-
     async fn send_all(&self, wire: &[u8]) -> std::io::Result<()> {
         if wire.len() > MAX_TCP_FRAME {
             return Err(std::io::Error::new(
@@ -2563,17 +2524,6 @@ impl Transport {
     /// Fan `wire` out to every subflow (keepalives must keep all of them warm).
     ///
     /// On UDP and on the server this is just a normal send.
-    /// Announce a TCP subflow's slot index on that very connection.
-    ///
-    /// No-op on non-TCP carriers. The client calls this once per keepalive tick
-    /// for each of its `subflows` connections; see `mesh::subflow_slot_payload`.
-    pub async fn send_slot_declaration(&self, wire: &[u8], idx: usize) -> std::io::Result<()> {
-        match self {
-            Transport::TcpClient(client) => client.send_slot_declaration(wire, idx).await,
-            _ => Ok(()),
-        }
-    }
-
     pub async fn send_all(&self, wire: &[u8]) -> std::io::Result<()> {
         match self {
             Transport::Udp { socket } => socket.send(wire).await.map(|_| ()),
@@ -2935,22 +2885,19 @@ mod tests {
     }
 
     /// **Core regression for "occasional 2 Mbit/s / zero after a wobble"**:
-    /// `live_peers` must preserve the caller's slot order rather than sorting
-    /// by address. Sorting by ephemeral port happened to match the client's
-    /// `0..subflows` numbering on a fresh connection, but a reconnect with a
-    /// lower port permuted it — so the cached index pointed at a different
-    /// connection and a QUIC flow's ACKs were split from its data.
+    /// the live set must be canonically ordered, so that a cached subflow
+    /// index keeps pointing at the same endpoint regardless of the order in
+    /// which `Learned` happened to learn / unlearn peers.
     #[test]
-    fn live_peers_preserves_declared_slot_order() {
+    fn live_peers_order_is_canonical_and_stable() {
         let a: SocketAddr = "203.0.113.1:1".parse().unwrap();
         let b: SocketAddr = "203.0.113.2:2".parse().unwrap();
         let c: SocketAddr = "203.0.113.3:3".parse().unwrap();
-        // Slot order comes from the client's declaration, NOT address order.
-        let slots = [c, a, b];
-        let live = live_peers(&slots, |_| true);
-        assert_eq!(live, vec![c, a, b]);
-        // Still filters dead endpoints without reordering survivors.
-        assert_eq!(live_peers(&slots, |p| *p != a), vec![c, b]);
+        // Learning order (b learned first, then a, then c) must not matter.
+        let first = live_peers(&[b, a, c], |_| true);
+        let reordered = live_peers(&[c, b, a], |_| true);
+        assert_eq!(first, vec![a, b, c]);
+        assert_eq!(first, reordered, "index changed with learn order");
 
         // A reconnect that replaces one endpoint while the *length* stays the
         // same must still be visible to the cache key.
@@ -2958,8 +2905,7 @@ mod tests {
         let after = live_peers(&[a, b, c], |p| *p != c);
         assert_eq!(before.len(), after.len());
         assert_ne!(live_fingerprint(&before), live_fingerprint(&after));
-        // Order is part of the identity: swapping two slots must invalidate.
-        assert_ne!(live_fingerprint(&[a, b]), live_fingerprint(&[b, a]));
+        assert_eq!(live_fingerprint(&[a, b]), live_fingerprint(&[b, a]));
     }
 
     /// Cached bindings are keyed by a fingerprint of the live set, so a
