@@ -442,6 +442,17 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
         )))
     };
 
+    // TCP carrier only: the server must know the client's slot numbering.
+    let mut slot_announce = socket.is_tcp().then(|| {
+        tokio::spawn(slot_announce_loop(
+            Arc::clone(&socket),
+            cipher,
+            Arc::clone(&master_key),
+            obfuscator.clone(),
+            cfg.keepalive,
+        ))
+    });
+
     let mut assign_retry = if cfg.auto_tun {
         let mut ticker = tokio::time::interval(ASSIGN_RETRY);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -460,6 +471,7 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
             r = &mut up => return propagate("tun->net", r),
             r = &mut down => return propagate("net->tun", r),
             r = join_opt(&mut keepalive) => return propagate("keepalive", r),
+            r = join_opt(&mut slot_announce) => return propagate("subflow announce", r),
             r = policy_task_result(&mut policy_handle) => return r,
             _ = shutdown_signal() => {
                 info!("received shutdown signal; shutting down");
@@ -1113,6 +1125,45 @@ async fn keepalive_loop(
                 return Err(e).context("failed to send keepalive to server");
             }
             debug!("sent {}-byte keepalive", wire.len());
+        }
+    }
+}
+
+/// Periodically declare each TCP subflow's slot index **on that connection**.
+///
+/// Separate from `keepalive_loop` because auto-assign clients do not run the
+/// keepalive ticker at all — but they still open `subflows` connections and
+/// need the server to know which peer is which slot. Re-announcing every tick
+/// means a reconnect re-binds its new peer address immediately.
+async fn slot_announce_loop(
+    socket: Arc<Transport>,
+    cipher: Cipher,
+    master_key: Arc<[u8]>,
+    obfuscator: Option<Arc<Obfuscator>>,
+    interval: Duration,
+) -> Result<()> {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        for idx in 0..socket.subflows() {
+            let payload = shadowvpn::mesh::subflow_slot_payload(idx);
+            let datagram = match encrypt_packet(cipher, &master_key, &payload) {
+                Ok(d) => d,
+                Err(e) => {
+                    warn!("failed to encrypt subflow declaration, skipping: {e}");
+                    continue;
+                }
+            };
+            let wire = match obfuscator {
+                Some(ref o) => o.wrap(&datagram),
+                None => datagram,
+            };
+            // A down subflow is fine: its supervisor will reconnect, and the
+            // next tick announces the slot on the new connection.
+            if let Err(e) = socket.send_slot_declaration(&wire, idx).await {
+                debug!("subflow {idx} declaration skipped: {e}");
+            }
         }
     }
 }

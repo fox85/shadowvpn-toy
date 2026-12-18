@@ -127,9 +127,36 @@ struct Learned {
     clients: HashMap<IpAddr, ClientEntry>,
     /// Advertised subnet routes, matched by longest prefix after `clients`.
     subnets: SubnetTable,
+    /// TCP carrier: the client-declared subflow slot index for each peer.
+    ///
+    /// A client opens `subflows` connections and numbers them `0..N`; the
+    /// server only sees unrelated source ports. Without this map the server
+    /// would have to *guess* the numbering (e.g. by sorting ports), and a
+    /// reconnect with a lower ephemeral port permutes the guess — so the
+    /// reverse direction of one QUIC connection landed on a different TCP
+    /// connection than its forward direction, separating data from its ACKs.
+    /// Each client re-announces its slot every keepalive tick on the very
+    /// connection being described, so a reconnect re-binds immediately.
+    slots: HashMap<SocketAddr, usize>,
 }
 
 impl Learned {
+    /// Bind `peer` to the client-declared subflow slot index.
+    ///
+    /// Called from the control path for `Control::SubflowSlot`. The declaration
+    /// travels on the connection it describes, so `peer` is authoritative.
+    /// When a slot is re-announced on a new peer (reconnect), the old peer's
+    /// binding is removed to keep the map one-to-one.
+    fn set_slot(&mut self, peer: SocketAddr, slot: usize) {
+        if let Some(old) = self.slots.iter().find_map(|(p, i)| (*i == slot).then_some(*p)) {
+            if old != peer {
+                self.slots.remove(&old);
+                debug!("subflow slot {slot}: {old} replaced by {peer}");
+            }
+        }
+        self.slots.insert(peer, slot);
+    }
+
     /// Refresh a known client's liveness; `true` if nothing more is needed.
     ///
     /// Fast path for the per-packet learning work. Returns `true` when the
@@ -193,14 +220,15 @@ impl Learned {
     fn lookup(&self, dst: IpAddr, flow: u32, now: Instant, ttl: Duration) -> Option<Route> {
         if let Some(entry) = self.clients.get(&dst) {
             if now.saturating_duration_since(entry.last_seen) <= ttl && !entry.peers.is_empty() {
-                // Canonical order, matching `live_peers()` in the transport:
-                // `learn()` appends after a reconnect and `unlearn()` removes
-                // with `retain`, so the history list's order drifts. The send
-                // path caches an index into the live subset — an unstable order
-                // would silently move a QUIC flow to another connection.
+                // **Order by the client-declared slot**, not by address.
+                // The client's `choose_slot` numbers connections 0..subflows;
+                // the server must use the same numbering or a flow's reverse
+                // direction can land on a different connection than its
+                // forward direction. Sorting by ephemeral port (the previous
+                // approach) only agreed by luck on a fresh connection and
+                // broke as soon as a reconnect got a lower port.
                 let mut peers = entry.peers.clone();
-                peers.sort_unstable();
-                peers.dedup();
+                peers.sort_by_key(|p| self.slots.get(p).copied().unwrap_or(usize::MAX));
                 let n = peers.len();
                 let preferred = peers[(flow % n as u32) as usize];
                 return Some(Route { peers, preferred });
@@ -249,6 +277,14 @@ impl Learned {
         };
         if drop_mapping {
             self.clients.remove(&ip);
+        }
+        if let Some(peer) = last_peer {
+            // Only forget the slot binding if no other live client entry still
+            // references this endpoint.
+            let still_used = self.clients.values().any(|e| e.peers.contains(&peer));
+            if !still_used {
+                self.slots.remove(&peer);
+            }
         }
     }
 }
@@ -1147,6 +1183,11 @@ fn handle_control(
                 })
             })
         }
+        (Routing::Learn(state), Control::SubflowSlot(idx)) => {
+            state.learned.set_slot(peer, idx as usize);
+            debug!("tcp: {peer} declared subflow slot {idx}");
+            None
+        }
         (Routing::Learn(_), Control::PeerPush(_)) => {
             debug!("ignoring peer push from {peer}: pushes only flow server→client");
             None
@@ -1165,7 +1206,8 @@ fn handle_control(
             | Control::RoutePush(_)
             | Control::Assign(_)
             | Control::NameAdvert(_)
-            | Control::PeerPush(_),
+            | Control::PeerPush(_)
+            | Control::SubflowSlot(_),
         ) => {
             nat.touch(peer, now);
             debug!("ignoring mesh/assign/magic control from {peer}: NAT mode has no peer names");
@@ -1222,7 +1264,8 @@ fn encode_control(msg: &Control) -> Vec<u8> {
         Control::Keepalive(_)
         | Control::RouteAdvert(_)
         | Control::AssignReq(_)
-        | Control::NameAdvert(_) => {
+        | Control::NameAdvert(_)
+        | Control::SubflowSlot(_) => {
             debug!("refusing to encode client-originated control {msg:?}");
             Vec::new()
         }
@@ -1466,6 +1509,53 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Core regression for "occasional collapse to a few hundred kbit/s"**:
+    /// the server must order a client's peers by the **client-declared slot**,
+    /// not by ephemeral port. After a reconnect the new port can be lower than
+    /// the surviving ones, so address order permutes the list while slot order
+    /// stays correct. `lookup` feeds this list to the send path, whose index
+    /// must match the client's `choose_slot` numbering or a QUIC connection's
+    /// forward and reverse directions land on different TCP connections.
+    #[test]
+    fn lookup_orders_peers_by_declared_slot() {
+        let mut learned = Learned::default();
+        let ip: IpAddr = "10.9.0.2".parse().unwrap();
+        let p0: SocketAddr = "192.0.2.9:40000".parse().unwrap();
+        let p1: SocketAddr = "192.0.2.9:31000".parse().unwrap(); // reconnect, LOWER port
+        let p2: SocketAddr = "192.0.2.9:41000".parse().unwrap();
+        // Learn in slot order 0, 1, 2; address order is 1, 0, 2.
+        for p in [p0, p1, p2] {
+            learned.learn(ip, p, "");
+        }
+        learned.set_slot(p0, 0);
+        learned.set_slot(p1, 1);
+        learned.set_slot(p2, 2);
+
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        for flow in 0..64u32 {
+            let route = learned.lookup(ip, flow, now, ttl).unwrap();
+            assert_eq!(route.peers, vec![p0, p1, p2], "flow {flow}");
+            assert_eq!(route.preferred, route.peers[(flow % 3) as usize]);
+        }
+    }
+
+    /// A reconnect re-announcing a slot on a new peer replaces the old binding,
+    /// so the slot list stays one-to-one and no stale index survives.
+    #[test]
+    fn slot_reannounce_replaces_old_peer() {
+        let mut learned = Learned::default();
+        let ip: IpAddr = "10.9.0.2".parse().unwrap();
+        let old: SocketAddr = "192.0.2.9:40001".parse().unwrap();
+        let new: SocketAddr = "192.0.2.9:30001".parse().unwrap();
+        learned.learn(ip, old, "");
+        learned.set_slot(old, 1);
+        learned.learn(ip, new, "");
+        learned.set_slot(new, 1);
+        assert!(!learned.slots.contains_key(&old));
+        assert_eq!(learned.slots.get(&new), Some(&1));
+    }
 
     /// A minimal but valid 20-byte IPv4 header with the given src/dst.
     fn ipv4_header(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
