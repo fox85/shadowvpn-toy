@@ -1946,38 +1946,6 @@ impl TcpHub {
         live.get(idx).and_then(|p| outbound.get(p)).cloned()
     }
 
-    /// Send a control frame on **one specific subflow**, bypassing flow
-    /// scheduling.
-    ///
-    /// Used for the subflow-slot declaration: the server needs to know which
-    /// connection is slot `idx`, and a declaration must travel on the very
-    /// connection it describes. Control messages are rare, so one pooled copy
-    /// is fine.
-    async fn send_slot_declaration(&self, wire: &[u8], idx: usize) -> std::io::Result<()> {
-        // Clone the sender and drop the read guard **before** awaiting: a
-        // `RwLockReadGuard` held across an await makes the future non-Send on
-        // some targets, and this method is called from a spawned keepalive task.
-        let tx = {
-            let outbound = self.outbound.read().await;
-            match outbound.get(idx) {
-                Some(Some(tx)) => tx.clone(),
-                _ => return Ok(()), // subflow down; the next tick retries
-            }
-        };
-        let mut buf = self.pool.take();
-        if wire.len() > buf.capacity() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "subflow declaration exceeds the TCP frame limit",
-            ));
-        }
-        buf.as_mut_slice()[..wire.len()].copy_from_slice(wire);
-        buf.set_len(wire.len());
-        tx.send(buf)
-            .await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "subflow writer gone"))
-    }
-
     /// Queue a **pooled** frame. Nothing is allocated or copied: the `Buf`
     /// moves through the channel and its allocation returns to its pool when
     /// the writer drops it.
@@ -2313,6 +2281,38 @@ impl TcpClient {
     /// Used for keepalives and control traffic: each subflow must prove itself
     /// alive independently, or the server would expire the ones carrying no
     /// data and the tunnel would silently shrink to a single path.
+    /// Send a control frame on **one specific subflow**, bypassing flow
+    /// scheduling.
+    ///
+    /// Used for the subflow-slot declaration: the server needs to know which
+    /// connection is slot `idx`, and a declaration must travel on the very
+    /// connection it describes. Control messages are rare, so one pooled copy
+    /// is fine.
+    async fn send_slot_declaration(&self, wire: &[u8], idx: usize) -> std::io::Result<()> {
+        // Clone the sender and drop the read guard **before** awaiting: a
+        // `RwLockReadGuard` held across an await makes the future non-Send on
+        // some targets, and this method is called from a spawned keepalive task.
+        let tx = {
+            let outbound = self.outbound.read().await;
+            match outbound.get(idx) {
+                Some(Some(tx)) => tx.clone(),
+                _ => return Ok(()), // subflow down; the next tick retries
+            }
+        };
+        let mut buf = self.pool.take();
+        if wire.len() > buf.capacity() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "subflow declaration exceeds the TCP frame limit",
+            ));
+        }
+        buf.as_mut_slice()[..wire.len()].copy_from_slice(wire);
+        buf.set_len(wire.len());
+        tx.send(buf)
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "subflow writer gone"))
+    }
+
     async fn send_all(&self, wire: &[u8]) -> std::io::Result<()> {
         if wire.len() > MAX_TCP_FRAME {
             return Err(std::io::Error::new(
