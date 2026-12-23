@@ -1386,6 +1386,9 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
         shadowvpn::config::report_padding(cfg.padding);
         // `window / RTT` is a hard ceiling for any single client connection.
         shadowvpn::net::log_single_stream_ceiling(cfg.tcp_window);
+        if cfg!(target_os = "linux") {
+            info!("  TCP quickack  : renewed per inbound read (no delayed-ACK stalls)");
+        }
         if cfg.tcp_rotate_every == 0 {
             info!("  ordered flows : PINNED to one subflow (no reordering)");
         } else {
@@ -1410,16 +1413,6 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
                 "  QUIC / video  : aggregate all learned subflows, {} packets \
                  per in-order run",
                 cfg.udp_rotate_every
-            );
-        }
-        let dl = shadowvpn::transport::udp_frame_deadline_ms();
-        if dl == 0 {
-            info!("  datagram age  : unlimited (fully reliable TCP carrier)");
-        } else {
-            info!(
-                "  datagram age  : {} ms max — stale QUIC frames are dropped, \
-                 not delivered late",
-                dl
             );
         }
         if cfg.nat {

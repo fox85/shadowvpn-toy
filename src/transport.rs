@@ -75,6 +75,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 
 use log::{debug, info, warn};
 use rand::RngExt;
@@ -232,52 +234,6 @@ pub const TCP_CHANNEL_DEPTH: usize = 512;
 /// this to 64 batches of up to 32 frames (~2.9 MB) puts the queue above the
 /// BDP so a burst drains without stalling the socket reader.
 pub const TCP_INBOUND_DEPTH: usize = 64;
-
-/// Default delivery deadline for **datagram-shaped** frames on the TCP
-/// carrier, in milliseconds.
-///
-/// See [`stamp_deadline`] for why this exists: a QUIC datagram that arrives
-/// late is far worse for QUIC than one that never arrives at all. Set `0` via
-/// [`set_udp_frame_deadline_ms`] to disable the mechanism entirely.
-pub const DEFAULT_UDP_FRAME_DEADLINE_MS: u64 = 250;
-
-static UDP_FRAME_DEADLINE_MS: AtomicU64 = AtomicU64::new(DEFAULT_UDP_FRAME_DEADLINE_MS);
-
-/// Override the delivery deadline for datagram-shaped frames on the TCP
-/// carrier. `0` disables it. This is a process-wide setting; both ends may
-/// choose their own value and no negotiation is needed.
-pub fn set_udp_frame_deadline_ms(ms: u64) {
-    UDP_FRAME_DEADLINE_MS.store(ms, Ordering::Relaxed);
-}
-
-/// Current delivery deadline for datagram-shaped frames, in milliseconds.
-pub fn udp_frame_deadline_ms() -> u64 {
-    UDP_FRAME_DEADLINE_MS.load(Ordering::Relaxed)
-}
-
-/// Stamp an expiring delivery deadline on a frame before it enters the TCP
-/// carrier's outbound queue.
-///
-/// Only **unordered inner traffic** (UDP / QUIC / video) gets one. Inner TCP
-/// frames must stay reliably delivered (they carry their own reliability and
-/// would only answer a hole with an RTO), and `None` hints are the control
-/// path (keepalives, Assign, route pushes), which must never expire.
-///
-/// This is the whole of the "datagram emulation" policy: we do not try to
-/// guess which subflow is healthiest or how to reorder anything. We simply
-/// refuse to deliver a datagram that has become too old to be useful.
-fn stamp_deadline(wire: &mut Buf, hint: Option<FlowHint>) {
-    let Some(h) = hint else {
-        return; // control path: must never expire
-    };
-    if h.ordered {
-        return; // inner TCP carries its own reliability
-    }
-    let ms = udp_frame_deadline_ms();
-    if ms > 0 {
-        wire.set_deadline(Duration::from_millis(ms));
-    }
-}
 
 /// Frames parsed from one socket read before a batch is handed downstream.
 /// Bounded so one large `read(2)` cannot monopolise a reader task.
@@ -1152,6 +1108,12 @@ impl AsyncRead for SharedRead {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let stream = &*self.0;
+        // Refresh *before* the kernel may deliver the next segment. Linux
+        // decides between an immediate and a delayed ACK when the segment
+        // arrives; setting the option only after we have read it is too late
+        // for that segment's already-armed delayed-ACK timer.
+        #[cfg(target_os = "linux")]
+        crate::net::refresh_tcp_quickack(stream.as_raw_fd());
         loop {
             // `try_read` is the polling-safe primitive: it never registers
             // interest itself, so we stay in charge of readiness.
@@ -1163,6 +1125,15 @@ impl AsyncRead for SharedRead {
                 Ok(0) => return Poll::Ready(Ok(())), // EOF
                 Ok(n) => {
                     buf.advance(n);
+                    // Replenish the allowance for the *next* segment too: the
+                    // kernel consumes one immediate-ACK credit per ACK, so a
+                    // burst can drain between two reads. `TCP_QUICKACK` set
+                    // once at connection setup expires after a handful of
+                    // ACKs, and sparse inner datagrams (ICMP, QUIC ACKs)
+                    // otherwise each eat a full delayed-ACK timeout. See
+                    // `crate::net::refresh_tcp_quickack`.
+                    #[cfg(target_os = "linux")]
+                    crate::net::refresh_tcp_quickack(stream.as_raw_fd());
                     return Poll::Ready(Ok(()));
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -1574,9 +1545,6 @@ async fn tcp_write_loop(
 ) {
     let mut batch: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
     let mut out: Vec<u8> = Vec::with_capacity(READ_BUF_BYTES);
-    // Rate-limit the expiry log: a real stall can expire hundreds of frames
-    // per second, and logging each one would itself become a bottleneck.
-    let mut expired_total: u64 = 0;
 
     loop {
         batch.clear();
@@ -1600,32 +1568,9 @@ async fn tcp_write_loop(
         }
 
         let mut dropped = 0usize;
-        let mut expired = 0usize;
         for payload in batch.iter() {
-            // **The deadline check is the only place where a stale datagram can
-            // still be stopped.** Once `write_all` hands bytes to the kernel,
-            // TCP guarantees they will eventually arrive — after a retransmit
-            // they arrive *late*, in a burst, which is exactly what QUIC's loss
-            // detector interprets as persistent congestion. Dropping here turns
-            // that "late burst" back into an ordinary clean loss.
-            if payload.deadline_expired() {
-                expired += 1;
-                continue;
-            }
             if !append_frame(&mut out, &payload[..], padding) {
                 dropped += 1;
-            }
-        }
-        if expired > 0 {
-            let before = expired_total;
-            expired_total += expired as u64;
-            // Report once per 1024 expiries (and on the first one).
-            if before / 1024 != expired_total / 1024 || before == 0 {
-                info!(
-                    "tcp: dropped {expired} stale datagram frame(s) ({} total) — \
-                     keeping QUIC's loss recovery on the fast path",
-                    expired_total
-                );
             }
         }
         if dropped > 0 {
@@ -2533,17 +2478,14 @@ impl Transport {
     /// way to `append_frame`), one `Vec` allocation on the UDP carrier.
     pub async fn send_buf_to_hint(
         &self,
-        mut wire: Buf,
+        wire: Buf,
         peers: &[SocketAddr],
         preferred: SocketAddr,
         hint: Option<FlowHint>,
     ) -> std::io::Result<()> {
         match self {
             Transport::Udp { socket } => socket.send_to(&wire[..], &preferred).await.map(|_| ()),
-            Transport::TcpServer(hub) => {
-                stamp_deadline(&mut wire, hint);
-                hub.queue_buf(wire, peers, preferred, hint).await
-            }
+            Transport::TcpServer(hub) => hub.queue_buf(wire, peers, preferred, hint).await,
             Transport::TcpClient(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "a TCP client addresses one server; use send_buf_hint",
@@ -2552,13 +2494,10 @@ impl Transport {
     }
 
     /// Send a **pooled** datagram on the subflow chosen for `hint`.
-    pub async fn send_buf_hint(&self, mut wire: Buf, hint: FlowHint) -> std::io::Result<()> {
+    pub async fn send_buf_hint(&self, wire: Buf, hint: FlowHint) -> std::io::Result<()> {
         match self {
             Transport::Udp { socket } => socket.send(&wire[..]).await.map(|_| ()),
-            Transport::TcpClient(client) => {
-                stamp_deadline(&mut wire, Some(hint));
-                client.send_hint_buf(wire, hint).await
-            }
+            Transport::TcpClient(client) => client.send_hint_buf(wire, hint).await,
             Transport::TcpServer(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "a TCP server must address a specific peer; use send_buf_to_hint",
@@ -2986,54 +2925,6 @@ mod tests {
         assert_eq!(live_fingerprint(&[a, b]), live_fingerprint(&[b, a]));
     }
 
-    /// **The new deadline policy**: only datagram-shaped data traffic expires.
-    /// Inner TCP and control frames must keep the old fully-reliable semantics.
-    #[test]
-    fn deadline_is_stamped_only_for_unordered_data() {
-        let pool = BufPool::new(64, 1, 1);
-        let saved = udp_frame_deadline_ms();
-        set_udp_frame_deadline_ms(1);
-        let hash = 0x1234_5678;
-
-        let mut data = pool.take();
-        stamp_deadline(&mut data, Some(FlowHint { hash, ordered: false }));
-        assert!(!data.deadline_expired());
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(data.deadline_expired(), "unordered data must be stamped");
-        set_udp_frame_deadline_ms(0);
-        let mut disabled = pool.take();
-        stamp_deadline(&mut disabled, Some(FlowHint { hash, ordered: false }));
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(!disabled.deadline_expired(), "setting 0 disables stamping");
-        set_udp_frame_deadline_ms(1);
-
-        let mut tcp = pool.take();
-        stamp_deadline(&mut tcp, Some(FlowHint { hash, ordered: true }));
-        assert!(!tcp.deadline_expired(), "inner TCP must stay reliable");
-        let mut control = pool.take();
-        stamp_deadline(&mut control, None);
-        assert!(!control.deadline_expired(), "control path must never expire");
-
-        // An expired datagram frame is the one thing the writer may drop.
-        let mut stale = pool.take();
-        stale.set_deadline(Duration::ZERO);
-        assert!(stale.deadline_expired());
-        set_udp_frame_deadline_ms(saved);
-    }
-
-    /// Turning the deadline off must actually disable stamping (used as the
-    /// one-knob rollback if the mechanism ever misbehaves in the field).
-    #[test]
-    fn deadline_setting_is_global_and_defaults_on() {
-        assert_eq!(DEFAULT_UDP_FRAME_DEADLINE_MS, 250);
-        let saved = udp_frame_deadline_ms();
-        set_udp_frame_deadline_ms(0);
-        assert_eq!(udp_frame_deadline_ms(), 0);
-        set_udp_frame_deadline_ms(500);
-        assert_eq!(udp_frame_deadline_ms(), 500);
-        set_udp_frame_deadline_ms(saved);
-    }
-
     /// Cached bindings are keyed by a fingerprint of the live set, so a
     /// reconnect forces one fresh decision instead of leaving a stale index
     /// pointing at a different peer mid-flow.
@@ -3335,5 +3226,38 @@ mod tests {
         assert!(append_frame(&mut wire, b"payload", 32));
         let truncated = &wire[..wire.len() - 1];
         assert_eq!(read_all(truncated, true), Vec::<Vec<u8>>::new());
+    }
+
+    /// The immediate-ACK allowance must be renewed on *every* inbound read,
+    /// not just once at connection setup. Drive `SharedRead` over several
+    /// separate reads and make sure the renewal (a `setsockopt` on Linux)
+    /// neither panics nor disturbs the byte stream.
+    #[tokio::test]
+    async fn shared_read_renews_quickack_without_disturbing_the_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let mut peer = client;
+
+        let mut reader = SharedRead(Arc::new(server));
+        for round in 0..4u8 {
+            // Sparse, single-segment inbound data: exactly the shape that
+            // used to pay a ~165 ms delayed-ACK timeout.
+            let payload = [b'a' + round; 32];
+            peer.write_all(&payload).await.expect("write");
+            let mut got = [0u8; 32];
+            reader.read_exact(&mut got).await.expect("read_exact");
+            assert_eq!(got, payload, "read {round} was disturbed");
+        }
+    }
+
+    /// A refused `setsockopt` is advisory and must never take the carrier down.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn quickack_refresh_is_advisory() {
+        // Closed descriptor: the kernel refuses the option, and the function
+        // must only log at debug level.
+        crate::net::refresh_tcp_quickack(-1);
     }
 }

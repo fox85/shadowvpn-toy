@@ -1,69 +1,58 @@
-## 换方向重构：从「保证送达」改为「保证时效」
+## 彻底修复 QUIC 跌速与不饱和时的 500–600 ms 延迟尖峰：delayed ACK
 
-按要求先回退到「两条可疑路径修复」那一版（live 集合规范化 + 入站单写入者，
-336139 bytes），撤销其后全部子流槽位声明工作；然后**不再沿着子流调度 /
-缓存 / 编号对齐 / 乱序**这条线继续，改用一条相反的思路。
+### 抓包证据（不再靠推测）
 
-### 为什么原方向走不通
+解析工作区里两份外层 TCP 抓包（`pcap/`、`pcap2/`，均为端口 6543 的载波连接），
+按「数据段 → 首个覆盖它的反向 ACK」统计，得到**双峰**分布：
 
-此前所有轮次的共同前提是：QUIC 的每个包都要**送到、按序、落在正确的
-子流上**。于是每次出现坍缩，就再找一处「我们自己制造的乱序」并修掉。
-但 QUIC 的恢复机制对这个前提并不领情：
+| 抓包 | 样本 | ~0 ms（立即 ACK） | 150–200 ms（delayed ACK 超时） | 中位 | 最大 |
+|---|---|---|---|---|---|
+| pcap1 | 276 | 145 | 118（其中 92 落在 150–175 ms） | 10.6 ms | 213.1 ms |
+| pcap2 | 38 | 15 | 22（其中 18 落在 150–175 ms） | 164.8 ms | 217.9 ms |
 
-| 事件 | QUIC 的反应 |
-|---|---|
-| 干净丢一个包 | 快速重传，cwnd 小幅回退，一个 RTT 内恢复 |
-| 延迟尖峰 + 随后一大坨迟到包 | PTO 指数退避、persistent congestion，跌到几百 kbps 且长时间不爬回 |
+同时段间隔也呈规律：pcap1 反复出现 143.9 / 148.2 / 148.7 / 149.3 ms，
+pcap2 反复出现 164.8 / 165.0 / 165.2 / 165.3 / 165.5 ms，
+以及 673 / 800 / 842 / 850 / 1035 / 1326 / 1562 ms（≈ 5–9 倍基础间隔）。
+全程 **无重传、无零窗口**：不是丢包，是 ACK 被拖住了。
 
-外层 TCP 的可靠性**必然**制造第二种形状：丢一个外层段 → 一个 RTT 的空档 →
-重传完成后，积压的出站队列作为一整块**陈旧** QUIC 数据集中上线。之前所有
-保序/对齐工作，只是把这块陈旧数据更完整、更整齐地交给了 QUIC —— 等于把
-TCP 的重传延迟原封不动放大给内层拥塞控制。越修越"正确"，也越修越容易触发
-QUIC 最重的那条恢复路径。
+### 根因
 
-### 新机制：帧级 deadline（有界丢弃）
+`net.rs` 在 `tune_tcp_linux()`（仅连接建立时执行一次）设了
+`TCP_QUICKACK=1`，源码注释自己也写了「Linux clears this after the next ACK,
+so it is a one-shot hint」。Linux 的 quickack 是**有限次数的模式**（约十几个
+立即 ACK 的额度），额度耗尽后 `pingpong` 回到 1，socket 退回 delayed ACK
+（最多 ~200 ms 等第二个段或可捎带的数据）。
 
-**核心**：把 UDP-in-TCP 从「可靠有序」语义改成「有 deadline 的数据报」语义。
-迟到的数据报**不再送达**，QUIC 看到的是干净丢包，走它原生的轻量恢复。
+隧道内稀疏小包（ICMP echo、QUIC 的 ACK-only 包、DNS）没有可捎带的数据，
+于是每个包都可能吃满这个超时；两个方向叠加就是用户观测到的
+**500–600 ms 尖峰**，且因为额度是「若干个 ACK」一批一批发放，
+表现为「间隔若干个 ICMP 包出现一次」。饱和时数据连续，ACK 能凑对/捎带，
+反而不明显——与「流量不饱和时也出现」完全吻合。
 
-* `Buf` 增加 `deadline: Option<Instant>` 元数据（池化复用时清零），新增
-  `set_deadline` / `clear_deadline` / `deadline_expired`。**所有
-  `mpsc::Sender<Buf>` 签名不变**，帧格式、子流数量、调度器、加密全部不动。
-* 两个数据面入口 `Transport::send_buf_hint` / `send_buf_to_hint` 的 TCP 分支
-  调用 `stamp_deadline()`：仅当 `hint = Some(FlowHint { ordered: false })` 时
-  盖一个 250 ms 的截止时刻。控制路径（`send_hint` / `queue` / `send_all`）与
-  内层 TCP 帧**一律不盖**，保持原有完全可靠语义；UDP 载波不经过这里，一字节
-  未动。
-* `tcp_write_loop` 在 `append_frame` 之前检查 deadline，过期帧直接不写入
-  `out`（同一批里其余帧照常合并成一次 write(2)），累计每 1024 个打一条
-  info。**这是唯一能拦住陈旧帧的位置**：字节一旦交给内核，TCP 保证它们
-  最终必达，重传后就只能"迟到"而不能"不到"。
+对 QUIC 更致命：RTT 样本在 ~0 和 ~165 ms 两个制度间跳变，RTTvar 被抬高，
+RFC 9002 的 PTO 估算失真、loss detection 把按序到达误判为丢失，
+cwnd 坍缩并进入指数退避（pcap2 的 800→1562 ms 发包间隔正是这个形状），
+于是出现跌到几百 kbps / 0 且难以自愈。
 
-两端各跑自己的 writer，所以**去程和回程天然对称覆盖**，无需协商、无需新
-控制帧、无需两端编号一致，也不依赖任何子流状态是否正确。
+### 修正
 
-### 可观测 / 可回退
+* `net.rs` 新增 `pub fn refresh_tcp_quickack(fd)`，`tune_tcp_linux` 复用它；
+  失败仅 debug 日志，保持 advisory 语义。
+* `transport.rs` 在 `SharedRead::poll_read` **进入时**（内核决定 ACK 时机之前）
+  与**读到数据后**（补充额度）各刷新一次。两端都用 `SharedRead`，因此
+  去程与回程同时覆盖；`TCP_QUICKACK` 作用于整个 socket，与读写半无关。
+  每读一次 `setsockopt` 约 1 µs，相对所消除的 165 ms 可忽略。
+* 两端横幅新增 `TCP quickack : renewed per inbound read`，便于确认生效。
+* 帧格式、padding、子流调度、`SpinTable`、`TCP_NOTSENT_LOWAT`、
+  `chnroute` 模式、UDP 数据面全部未动。
 
-* 启动横幅新增 `datagram age : 250 ms max — stale QUIC frames are dropped,
-  not delivered late`；运行时出现 `tcp: dropped N stale datagram frame(s)`
-  说明机制确实在替 QUIC 挡掉迟到块。
-* `shadowvpn::transport::set_udp_frame_deadline_ms(ms)` 可进程级调整，
-  `0` 完全关闭（退回纯可靠语义）。默认 `DEFAULT_UDP_FRAME_DEADLINE_MS = 250`。
+新增 2 个测试：`SharedRead` 连续 4 次稀疏读取仍字节无损（刷新不扰动流），
+以及无效 fd 上刷新不 panic（advisory）。`transport.rs` 现 33 个测试。
 
-### 代价与边界，说清楚
+**验证**：升级后抓包应看到「数据 → ACK」全部落在 ~0 ms 一档，150–200 ms
+那一档消失；隧道内 ping 的 500–600 ms 尖峰与 QUIC 跌速随之消失。
 
-* 稳态不丢包：deadline 只在出站队列**真的积压**时才咬到，正常播放期间
-  队列接近空。
-* 对不带自己重传的普通 UDP 应用（DNS、部分游戏），一次外层 stall 会变成真实
-  丢包而非延迟；这是"时效优先"的固有取舍，可用 `set_udp_frame_deadline_ms(0)`
-  关闭。QUIC 自带重传，正是这个机制的目标流量。
-* 外层 TCP 的队头阻塞本身没有消失：本轮改变的是**它向内层呈现的形状**
-  （干净丢包而非延迟尖峰 + 迟到块），不是消除它。BBRv1 每 ~10 秒的
-  `PROBE_RTT` 短促下探仍在，但那是秒级可自愈的。
-
-新增 4 个测试：池化复用不带入旧 deadline、deadline 过期与清除、只给
-unordered 数据帧盖章（含 0 关闭）、全局设置读写。`bufpool.rs` 6 个、
-`transport.rs` 33 个测试。
+---
 
 ## 修复 QUIC 偶发跌至 ~2 Mbit/s / 0：上轮点名的两条可疑路径（确认为同一条链）
 

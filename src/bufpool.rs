@@ -23,7 +23,6 @@
 
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 /// A recycled packet buffer: `data[..len]` is the live packet.
 ///
@@ -33,13 +32,6 @@ pub struct Buf {
     data: Option<Vec<u8>>,
     len: usize,
     pool: Arc<BufPool>,
-    /// If set, the frame must reach the TCP carrier before this instant or be
-    /// dropped instead. See [`Buf::set_deadline`].
-    ///
-    /// This is **metadata on the recycling buffer**, not a second channel
-    /// type: every existing `mpsc::Sender<Buf>` keeps its signature, and the
-    /// deadline travels with the packet at zero allocation cost.
-    deadline: Option<Instant>,
 }
 
 impl Buf {
@@ -59,26 +51,6 @@ impl Buf {
     pub fn set_len(&mut self, n: usize) {
         assert!(n <= self.capacity(), "buf len {n} exceeds capacity");
         self.len = n;
-    }
-
-    /// Give this frame a delivery deadline.
-    ///
-    /// Used for datagram-shaped inner traffic (UDP / QUIC). The TCP carrier's
-    /// writer drops an expired frame instead of writing it, so a stalled
-    /// connection cannot later release a burst of stale datagrams. Ordered
-    /// (inner TCP) frames and control frames never set one.
-    pub fn set_deadline(&mut self, after: Duration) {
-        self.deadline = Some(Instant::now() + after);
-    }
-
-    /// Remove any deadline, making the frame reliably delivered again.
-    pub fn clear_deadline(&mut self) {
-        self.deadline = None;
-    }
-
-    /// Whether the frame has outlived its delivery deadline.
-    pub fn deadline_expired(&self) -> bool {
-        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     /// The live packet as a mutable slice, for in-place rewriting (NAT).
@@ -166,9 +138,6 @@ impl BufPool {
             data: Some(data),
             len: 0,
             pool: Arc::clone(self),
-            // A recycled allocation must not inherit the previous packet's
-            // deadline; every user stamps it explicitly if it needs one.
-            deadline: None,
         }
     }
 
@@ -229,31 +198,6 @@ mod tests {
     fn capacity_matches_the_request() {
         let pool = BufPool::new(1500, 1, 1);
         assert_eq!(pool.take().capacity(), 1500);
-    }
-
-    /// A pooled buffer must never inherit a deadline from the packet that
-    /// previously owned the allocation — that would silently make unrelated
-    /// traffic (inner TCP, control frames) expire.
-    #[test]
-    fn recycled_buffer_has_no_deadline() {
-        let pool = BufPool::new(16, 1, 1);
-        {
-            let mut b = pool.take();
-            b.set_deadline(Duration::from_secs(60));
-            assert!(!b.deadline_expired());
-        } // returns to the pool
-        let b = pool.take();
-        assert!(!b.deadline_expired(), "deadline leaked through the pool");
-    }
-
-    #[test]
-    fn deadline_expires_and_can_be_cleared() {
-        let pool = BufPool::new(16, 1, 1);
-        let mut b = pool.take();
-        b.set_deadline(Duration::ZERO);
-        assert!(b.deadline_expired());
-        b.clear_deadline();
-        assert!(!b.deadline_expired());
     }
 
     #[test]

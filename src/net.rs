@@ -163,9 +163,11 @@ mod linux_tcp {
     pub const TCP_CONGESTION: libc::c_int = 13;
     pub const TCP_NOTSENT_LOWAT: libc::c_int = 25;
     /// Ask for an immediate ACK instead of a delayed one. Linux clears this
-    /// after the next ACK, so it is a one-shot hint rather than a persistent
-    /// mode; it shortens the initial window growth and the first recovery
-    /// after a loss, which is where a real-time stream feels the stall most.
+    /// after a small number of ACKs, so it is a *finite* hint rather than a
+    /// persistent mode: setting it once at connection setup covers the initial
+    /// window growth and then silently expires, after which the socket falls
+    /// back to delayed ACK (up to ~200 ms per sparse segment). See
+    /// [`refresh_tcp_quickack`] for why the data plane must renew it.
     pub const TCP_QUICKACK: libc::c_int = 12;
     /// Like `SO_RCVBUF` but ignores `net.core.rmem_max`; needs `CAP_NET_ADMIN`.
     /// VPN processes normally run as root, so this is usually available.
@@ -304,6 +306,44 @@ fn apply_tcp_buffers(fd: libc::c_int, window: usize) {
     }
 }
 
+/// Renew the socket's immediate-ACK allowance on Linux.
+///
+/// `TCP_QUICKACK` is **not** a persistent mode. The kernel grants a small
+/// number of immediate ACKs and then falls back to delayed ACK, which waits up
+/// to ~200 ms for a second segment or a data packet to piggyback on. For a
+/// tunnel carrying sparse inner datagrams (ICMP echo, QUIC ACK-only packets,
+/// DNS) there is nothing to piggyback on, so *every* such packet pays that
+/// delay. Worse, it is not a constant offset: captures show a bimodal
+/// data→ACK latency of either ~0 ms or ~165 ms, so inner RTT samples alternate
+/// between two regimes. QUIC's RTT variance then inflates its PTO, loss
+/// detection starts calling in-order arrivals losses, and the congestion
+/// window collapses — the "video falls to a few kbps" symptom.
+///
+/// Renewing the allowance whenever the carrier reads inbound data keeps the
+/// socket in immediate-ACK mode for the whole life of the connection, on both
+/// ends (server and client both use `SharedRead`). One cheap `setsockopt` per
+/// read is negligible next to the RTT it removes, and failures are advisory:
+/// an older kernel simply keeps its default behaviour.
+#[cfg(target_os = "linux")]
+pub fn refresh_tcp_quickack(fd: std::os::fd::RawFd) {
+    let quickack: u32 = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            linux_tcp::TCP_QUICKACK,
+            &quickack as *const u32 as *const libc::c_void,
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        log::debug!(
+            "could not refresh TCP_QUICKACK: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
 /// Apply the Linux-only TCP tuning that needs raw `setsockopt`.
 ///
 /// Both options are advisory: an older kernel, a container that forbids
@@ -382,22 +422,9 @@ fn tune_tcp_linux(fd: std::os::fd::RawFd, window: usize) {
         // Delayed ACKs (up to ~200 ms on Linux) stretch the outer TCP's RTT
         // sample and slow down loss recovery. A real-time UDP-in-TCP stream
         // has no retransmit timer of its own, so every extra RTT of stall is
-        // visible as a video freeze. This is advisory and one-shot; failure
-        // is harmless and must not be noisy.
-        let quickack: u32 = 1;
-        let qrc = libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            linux_tcp::TCP_QUICKACK,
-            &quickack as *const u32 as *const libc::c_void,
-            std::mem::size_of::<u32>() as libc::socklen_t,
-        );
-        if qrc != 0 {
-            log::debug!(
-                "could not set TCP_QUICKACK: {}",
-                std::io::Error::last_os_error()
-            );
-        }
+        // visible as a video freeze. This only arms the *initial* burst; the
+        // reader renews it on every inbound read (see `refresh_tcp_quickack`).
+        refresh_tcp_quickack(fd);
     }
     apply_tcp_buffers(fd, window);
 }

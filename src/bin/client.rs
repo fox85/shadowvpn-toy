@@ -157,6 +157,9 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
             "TCP subflows   : {} ({}x windows for several concurrent flows)",
             cfg.subflows, cfg.subflows
         );
+        if cfg!(target_os = "linux") {
+            info!("TCP quickack   : renewed per inbound read (no delayed-ACK stalls)");
+        }
         if cfg.udp_rotate_every == 0 {
             info!(
                 "QUIC / video   : PINNED to one subflow (zero reordering, \
@@ -172,16 +175,6 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
             info!(
                 "QUIC / video   : aggregate {} subflows, {} packets per in-order run",
                 cfg.subflows, cfg.udp_rotate_every
-            );
-        }
-        let dl = shadowvpn::transport::udp_frame_deadline_ms();
-        if dl == 0 {
-            info!("datagram age   : unlimited (fully reliable TCP carrier)");
-        } else {
-            info!(
-                "datagram age   : {} ms max — stale QUIC frames are dropped, not \
-                 delivered late",
-                dl
             );
         }
     }
