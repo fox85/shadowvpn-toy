@@ -1,3 +1,71 @@
+## 撤销上一轮节流修复真正的 FIFO 排队（第二轮抓包实证）
+
+### 先认错：上一轮是我引入的回归
+
+上一轮的 `MAX_WRITE_BYTES = 64 KiB` + 每轮 `yield_now()` + `deferred` 队列，
+把 writer 限制成「每个调度轮只消化 ~50 帧」。`TCP_CHANNEL_DEPTH = 512` 的
+出站通道因此长期接近满，relay processor 每帧都停在 `send().await` 上，直到
+攒够一整批被一次性排空——**节流反而制造了更大的蓄水池**。用户实测：整体
+下载不超过 100 Mbps，PING 高延迟仍在。已全部撤销：字节上限、deferred、
+writer 的 yield、三处 processor 的 `PACE_YIELD_FRAMES` 让出，以及 batch.rs
+里的常量。
+
+### 第二轮抓包（`1.pcap`，13.4 s / 38084 包；配置 tcp, subflows=1,
+### udp_rotate_every=0, tcp_rotate_every=0, tcp_window_mb=32, padding=8）
+
+| 观测 | 数值 |
+|---|---|
+| 下行 QUIC 吞吐 | 每秒 **33.9 / 55.4 / 48.9 / 37.1 / 61.6 / 48.7 / 56.7 Mbps**（稳定但不达标） |
+| 大脉冲 | **2336 包 / 3.0 MB in 26 ms**、2104 包 / 2.7 MB、1683 包 / 2.1 MB |
+| 批内包间隔 | 中位 **0.0038 ms**；>100 ms 的空隙 26 次，最长 270 ms |
+| ICMP RTT | 8 次：169.7 / 174.9 / 181.4 / 252.3 / 344.5 / **495.0 / 515.2 / 553.5** ms，呈 **≈170 ms 整数倍阶梯** |
+
+**决定性证据**：把 ICMP reply 时刻与大脉冲时间线对齐，reply 几乎精确落在
+脉冲结束处（9.4836 ↔ 9.4795–9.4862；10.1701 ↔ 10.1441–**10.1701**；
+11.5040 ↔ 11.5011–11.5153；12.3334 ↔ 12.2118–12.2340）。
+**ICMP reply 是被夹在下行批量洪流里、跟着大脉冲一起被交付的。**
+
+### 真因：优先级做错了层次
+
+上一轮在 `tcp_write_loop` **出队之后**做小帧优先，但拥塞发生在**入队之前**：
+`mpsc::channel(512)` 是单一 FIFO。当 512 个大帧排着队，一个 QUIC ACK /
+ICMP reply 的 `send().await` 只能插到队尾，先等整个 backlog 排空才能被
+writer 看见。writer 里的分区再正确也来不及。RTT 的 170 ms 整数倍正是
+「排了 N 个批次的队」，且与吞吐正相关（吞吐越高的秒延迟越大）完全吻合。
+
+QUIC 侧同理：ACK 成块到达 → ACK 时钟断续 → PTO 退避 → cwnd 坍缩；
+服务端 processor 被 `send().await` 卡住 → 每 RTT 倾倒 3 MB → 又一轮排队。
+
+### 修复：双优先级出站队列（重构 `Outbound`）
+
+* 新增 `struct Outbound { hi, lo }`：`SMALL_FRAME_MAX = 512` 以下（QUIC ACK、
+  ICMP、纯 TCP ACK、控制帧；含最大 255 B padding 仍 <355 B）走 `hi`，
+  全尺寸隧道帧（~1250 B）走 `lo`。**两条独立 bounded channel，各 512 深**。
+* `Outbound::send()` 在**入队时**分类；`choose_tx` / `choose_slot` /
+  `queue_buf` / `send_hint_buf` / `queue` / `send_hint` / `send_all` 全部改用
+  `Outbound`，`Slots` / `Dialled` / `TcpHub.outbound` / `slot_of` 同步换型。
+* `backlog()` 只统计 `lo`，保持 `UNORDERED_SPILL_BACKLOG = 384` 与
+  `ORDERED_SPILL_BACKLOG` 的原有语义；`None`（重连中）仍是 `usize::MAX`。
+* `tcp_write_loop` 改为收两个 receiver：`biased` select 优先等 `hi`，一轮内
+  非阻塞 drain 两条队列，`hi` 帧排在 `lo` 帧之前一次 `write(2)` 写出。
+  **无字节上限、无 deferred、无强制 yield**——writer 全速排空，背压交给
+  bounded channel；`drain(..)` 保留 Vec 容量且每个 `Buf` 自动回池。
+* 两端横幅改为 `TCP ack priority: frames <= 512 B use a separate
+  high-priority queue`。
+
+帧格式、padding、加密、子流调度、`SpinTable`、`TCP_NOTSENT_LOWAT`、
+`TCP_CHANNEL_DEPTH` 数值、`chnroute` 模式、UDP 数据面全部未动。
+
+新增 3 个测试：真实 socket 验证「先塞满 12 个 bulk、再入队 ACK」时 ACK 是
+第 1 帧且 bulk 顺序不变（上一版实现无法通过这个测试）；`Outbound::send`
+分类与 `backlog` 只计 `lo`；阈值上下界不会误分类。`transport.rs` 现 35 个测试。
+
+**验证**：升级后抓包应看到 ICMP RTT 回到稳定 ~170 ms 单峰、无 495–553 ms
+阶梯；下行不再出现 2000+ 包 / 3 MB 脉冲；整体吞吐应回到 100 Mbps 以上且
+QUIC 不再跌到 0。
+
+---
+
 ## 重构数据面 ACK 时钟：小帧优先 + 协作让出（新抓包 1.pcap 实证）
 
 ### 上一版为何不够

@@ -198,15 +198,16 @@ pub const VERIFIED_STALLED_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// Accept-queue backlog for the server's TCP listener.
 pub const TCP_BACKLOG: u32 = 1024;
 
-/// Per-connection outbound queue depth, and the depth of the hub's aggregated
-/// inbound channel. Bounded so a stalled peer applies backpressure instead of
-/// growing the heap without limit.
+/// Depth of each of a connection's two outbound channels (`hi` and `lo`, see
+/// [`Outbound`]), and of the hub's aggregated inbound channel. Bounded so a
+/// stalled peer applies backpressure instead of growing the heap without
+/// limit.
 ///
 /// ## Depth is a burst budget, not a latency budget
 ///
-/// This queue is only *used* when the writer cannot keep up; `tcp_write_loop`
-/// drains up to 64 frames with `try_recv` on every wakeup, so in steady state
-/// the channel is empty and its depth adds no delay. What depth buys is room
+/// The `lo` queue is only *used* when the writer cannot keep up;
+/// `tcp_write_loop` drains `hi` first and up to 64 `lo` frames per round, so
+/// in steady state the channels are empty and their depth adds no delay. What depth buys is room
 /// for a burst: a video seek produces hundreds of frames at once, and a
 /// 128-frame (~190 KB) queue was only ~15% of the bandwidth-delay product on
 /// a 150 Mbit/s / 66 ms path. It filled instantly, the worker blocked in
@@ -264,15 +265,6 @@ const WRITE_BATCH_FRAMES: usize = 64;
 /// from "bulk data" without parsing the (encrypted) payload.
 pub const SMALL_FRAME_MAX: usize = 512;
 
-/// Maximum bytes put into one `write(2)`.
-///
-/// A full 64-frame data batch is ~85 KiB. Handing that to the kernel in one
-/// syscall lets one subflow monopolise the send queue for an entire ACK clock
-/// tick, and anything queued behind it (notably a QUIC ACK) waits for the
-/// whole block. Splitting at 64 KiB additionally bounds how long the writer
-/// task runs without yielding to the runtime.
-const MAX_WRITE_BYTES: usize = 64 * 1024;
-
 /// How long the accept loop backs off after a transient `accept()` failure.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
@@ -310,7 +302,7 @@ fn reconnect_policy(opts: &TcpOptions) -> (Duration, u32) {
 
 /// One successful dial: outbound sender, local address, reader task.
 type Dialled = (
-    mpsc::Sender<Buf>,
+    Outbound,
     Option<SocketAddr>,
     tokio::task::JoinHandle<std::io::Result<()>>,
 );
@@ -981,15 +973,64 @@ pub fn flow_hash(packet: &[u8]) -> u32 {
     classify(packet).hash
 }
 
+/// Outbound queue for one TCP subflow: **two channels, two priorities**.
+///
+/// This is the fix for the "ACK / ICMP behind bulk data" problem. A single
+/// bounded `mpsc::channel` is a FIFO: when 512 bulk frames are queued, a QUIC
+/// ACK or an ICMP reply `send().await`s at the tail and waits for the whole
+/// backlog to drain — several RTTs on a 163 ms path, which is exactly the
+/// 170 / 340 / 510 ms RTT ladder seen in the captures. Prioritising *inside*
+/// the writer cannot help, because the small frame has not been dequeued yet.
+///
+/// Small frames (≤ [`SMALL_FRAME_MAX`], i.e. ACKs, ICMP, pure TCP ACKs and
+/// control messages) go to `hi`; bulk data goes to `lo`. The writer drains
+/// `hi` first on every round and emits it ahead of that round's `lo` batch,
+/// so small frames never wait behind bulk data at either the enqueue or the
+/// dequeue stage. Bulk frames still keep their FIFO order in `lo`.
+#[derive(Clone)]
+struct Outbound {
+    hi: mpsc::Sender<Buf>,
+    lo: mpsc::Sender<Buf>,
+}
+
+impl Outbound {
+    /// Create the queue and the two receivers its writer task needs.
+    fn new_pair() -> (Self, mpsc::Receiver<Buf>, mpsc::Receiver<Buf>) {
+        let (hi_tx, hi_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
+        let (lo_tx, lo_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
+        (Self { hi: hi_tx, lo: lo_tx }, hi_rx, lo_rx)
+    }
+
+    /// Enqueue by size class. Called from the relay loops; `await`s only when
+    /// that class's bounded channel is full, so a bulk backlog can no longer
+    /// hold up an ACK.
+    async fn send(&self, wire: Buf) -> Result<(), mpsc::error::SendError<Buf>> {
+        if wire.len() <= SMALL_FRAME_MAX {
+            self.hi.send(wire).await
+        } else {
+            self.lo.send(wire).await
+        }
+    }
+
+    /// Bulk frames waiting behind this subflow's writer.
+    ///
+    /// Only `lo` counts: `hi` carries sparse ACKs and control frames, whose
+    /// depth is not a congestion signal. Keeping the old 0..512 range also
+    /// preserves the meaning of [`UNORDERED_SPILL_BACKLOG`] / [`ORDERED_SPILL_BACKLOG`].
+    fn backlog(&self) -> usize {
+        TCP_CHANNEL_DEPTH.saturating_sub(self.lo.capacity())
+    }
+}
+
 /// Look up subflow `idx`'s writer handle, flattening the nested `Option`.
 ///
 /// The returned borrow comes from the *guard's contents*, not from the guard's
 /// own lifetime parameter — `Deref` hands out `&'a T` for `&'a Guard`, so `'a`
 /// on the outer reference is what the result inherits.
 fn slot_of<'a>(
-    outbound: &'a tokio::sync::RwLockReadGuard<'_, Vec<Option<mpsc::Sender<Buf>>>>,
+    outbound: &'a tokio::sync::RwLockReadGuard<'_, Vec<Option<Outbound>>>,
     idx: usize,
-) -> Option<&'a mpsc::Sender<Buf>> {
+) -> Option<&'a Outbound> {
     outbound.get(idx).and_then(|s| s.as_ref())
 }
 
@@ -999,9 +1040,9 @@ fn slot_of<'a>(
 /// space is what is waiting. A subflow that is keeping up sits near zero; one
 /// that is congested — or reconnecting, in which case there is no sender at
 /// all — reads as maximally backed up.
-fn backlog(slot: Option<&mpsc::Sender<Buf>>) -> usize {
+fn backlog(slot: Option<&Outbound>) -> usize {
     match slot {
-        Some(tx) => TCP_CHANNEL_DEPTH.saturating_sub(tx.capacity()),
+        Some(o) => o.backlog(),
         // No live connection (reconnecting): `pick_subflow` treats this as
         // "dead" and avoids it.
         None => usize::MAX,
@@ -1550,123 +1591,107 @@ where
     }
 }
 
-/// Drive one connection's write half: coalesce queued frames into one write,
-/// **but never let bulk data hold up an ACK**.
+/// Drive one connection's write half from the two priority channels.
 ///
-/// ## Why the priority split exists
+/// Each round blocks on **either** channel (biased towards `hi`), then drains
+/// both without waiting and emits `hi` frames ahead of the `lo` batch in one
+/// `write(2)`. So an ACK that arrives while 512 bulk frames are queued in
+/// `lo` still goes out in the very next round, in front of them, while bulk
+/// frames keep their own FIFO order.
 ///
-/// TCP is a byte stream: the order in which frames are appended to `out` is
-/// the order in which the kernel sends them, and it will not reorder them.
-/// A pure QUIC ACK (or an ICMP reply / inner TCP ACK) that happens to be
-/// queued behind a full 64-frame data batch waits for the whole ~85 KiB block
-/// to be written before it can leave. On a 163 ms RTT path that is an extra
-/// chunk of latency on exactly the packet that drives QUIC's ACK clock; when
-/// it repeats, loss detection declares persistent congestion and the PTO
-/// backs off exponentially (0.4 / 0.8 / 1.3 / 1.8 s pauses followed by a
-/// multi-megabyte dump — the shape seen in the captures).
-///
-/// So each round: if the pending set contains any small (ACK/control) frame,
-/// write **only** those first and defer the bulk frames to the next round.
-/// Deferred frames keep their relative order, so bulk data is never
-/// reordered; only ACKs are allowed to jump ahead of it, which is precisely
-/// what ACK prioritisation means. Within each class order is stable.
-///
-/// A round is additionally capped at [`MAX_WRITE_BYTES`] so one writer task
-/// cannot monopolise its subflow's send queue (or the Tokio worker) for a
-/// whole ACK-clock tick.
+/// There is deliberately **no byte cap, no deferred queue and no forced
+/// yield** in this loop. A previous attempt capped each round at 64 KiB and
+/// yielded every round; that throttled the writer to ~50 frames per scheduler
+/// turn, kept the 512-deep bulk channel full, and made the relay processor
+/// block on `send().await` until a whole batch was drained. The result was a
+/// 3 MB dump every RTT and a hard ~50 Mbit/s ceiling. The writer must drain
+/// as fast as the kernel will accept data; backpressure belongs to the
+/// bounded channel, not to an artificial rate limit in the writer.
 async fn tcp_write_loop(
     mut writer: SharedWrite,
-    mut outbound: mpsc::Receiver<Buf>,
+    mut hi_rx: mpsc::Receiver<Buf>,
+    mut lo_rx: mpsc::Receiver<Buf>,
     abort: Arc<Notify>,
     padding: usize,
 ) {
-    let mut batch: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
-    // Bulk frames held back while a small frame is sent ahead of them.
-    let mut deferred: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
+    let mut hi: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
+    let mut lo: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
     let mut out: Vec<u8> = Vec::with_capacity(READ_BUF_BYTES);
+    let mut hi_open = true;
+    let mut lo_open = true;
 
     loop {
-        batch.clear();
+        hi.clear();
+        lo.clear();
         out.clear();
 
-        if deferred.is_empty() {
-            // Idle: block for the first frame, then drain whatever else is
-            // queued in the same channel lock acquisition. Ends on force-reset
-            // too, so this task drops its `Arc<TcpStream>` promptly and the
-            // socket actually closes (which is what sends the RST — see
-            // `SharedWrite`). `recv_many` is cancel-safe; any buffers already
-            // moved into `batch` are simply dropped, returning to their pool.
-            let got = tokio::select! {
+        // Ends on force-reset too, so this task drops its `Arc<TcpStream>`
+        // promptly and the socket actually closes (which is what sends the
+        // RST — see `SharedWrite`). `recv_many` is cancel-safe; any buffers
+        // already moved are simply dropped, returning them to their pool.
+        let which = if hi_open {
+            tokio::select! {
+                biased;
                 _ = abort.notified() => return,
-                n = outbound.recv_many(&mut batch, WRITE_BATCH_FRAMES) => n,
-            };
-            if got == 0 {
-                return; // every sender is gone
+                n = hi_rx.recv_many(&mut hi, WRITE_BATCH_FRAMES) => (0, n),
+                n = lo_rx.recv_many(&mut lo, WRITE_BATCH_FRAMES) => (1, n),
+            }
+        } else if lo_open {
+            tokio::select! {
+                _ = abort.notified() => return,
+                n = lo_rx.recv_many(&mut lo, WRITE_BATCH_FRAMES) => (1, n),
             }
         } else {
-            // Bulk frames are waiting. Older deferred frames come first, so
-            // bulk keeps its global order; a non-blocking drain then appends
-            // any newly arrived frames (notably ACKs) for the partition step.
-            batch.append(&mut deferred);
-            while batch.len() < WRITE_BATCH_FRAMES {
-                match outbound.try_recv() {
-                    Ok(b) => batch.push(b),
-                    Err(_) => break,
+            return;
+        };
+        if which.1 == 0 {
+            if which.0 == 0 {
+                hi_open = false;
+            } else {
+                lo_open = false;
+            }
+            // The other channel may still hold frames; loop again to drain it.
+            continue;
+        }
+
+        // Non-blocking top-up: everything already queued in either class is
+        // taken in this round, `hi` first when it has anything.
+        while hi_open && hi.len() < WRITE_BATCH_FRAMES {
+            match hi_rx.try_recv() {
+                Ok(b) => hi.push(b),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    hi_open = false;
+                    break;
+                }
+            }
+        }
+        while lo_open && lo.len() < WRITE_BATCH_FRAMES {
+            match lo_rx.try_recv() {
+                Ok(b) => lo.push(b),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    lo_open = false;
+                    break;
                 }
             }
         }
 
-        // Stable partition: both classes keep their input order, and the
-        // combined emission order is `small` then `large`. So an ACK is
-        // moved ahead of the bulk frames in front of which it would otherwise
-        // sit, while no two bulk frames ever swap places.
-        //
-        // Both classes are emitted in the *same* round (small first). Emitting
-        // only small frames whenever one appears would starve the deferred
-        // bulk under a steady ACK stream — at ~1 ACK per 10 data packets that
-        // is a real, continuous load, not an edge case.
-        let mut small: Vec<Buf> = Vec::new();
-        let mut large: Vec<Buf> = Vec::new();
-        for payload in batch.drain(..) {
-            if payload.len() <= SMALL_FRAME_MAX {
-                small.push(payload);
-            } else {
-                large.push(payload);
-            }
-        }
-
         let mut dropped = 0usize;
-        for payload in small.iter() {
+        // Small frames first: they are the ACK clock. Within `hi` and within
+        // `lo` the order is stable, so bulk data is never reordered. `drain`
+        // keeps each Vec's capacity for the next round, and each `Buf` returns
+        // to its pool as it is dropped at the end of the iteration.
+        for payload in hi.drain(..) {
             if !append_frame(&mut out, &payload[..], padding) {
                 dropped += 1;
             }
         }
-        // Small frames are never deferred: they are few and they must not be
-        // delayed by the byte cap below.
-        drop(small);
-
-        let mut bytes = out.len();
-        let mut rest = Vec::new();
-        // A single frame can itself approach MAX_TCP_FRAME (64 KiB), which
-        // with framing/padding slightly exceeds the write cap. Always emit the
-        // first bulk frame when nothing else went out, or it would be deferred
-        // forever and the writer would spin on an empty `out`.
-        let force_first = out.is_empty();
-        let mut first = true;
-        for payload in large {
-            let over_cap = bytes
-                .saturating_add(payload.len() + TCP_LEN_PREFIX + MAX_PADDING)
-                > MAX_WRITE_BYTES;
-            if !(force_first && first) && (!rest.is_empty() || over_cap) {
-                rest.push(payload);
-            } else if append_frame(&mut out, &payload[..], padding) {
-                bytes = out.len();
-            } else {
+        for payload in lo.drain(..) {
+            if !append_frame(&mut out, &payload[..], padding) {
                 dropped += 1;
             }
-            first = false;
         }
-        deferred = rest;
         if dropped > 0 {
             warn!("dropped {dropped} packet(s) that could not be framed for TCP");
         }
@@ -1677,10 +1702,6 @@ async fn tcp_write_loop(
             debug!("tcp write failed: {e}");
             return;
         }
-        // Let the reader half, the keepalive ticker and the other subflows'
-        // writers run between bulk blocks. Without this, a long run of
-        // immediately-ready writes occupies a runtime worker continuously.
-        tokio::task::yield_now().await;
     }
 }
 
@@ -1809,7 +1830,7 @@ pub struct TcpHub {
     /// Aggregated inbound frames from every connection.
     inbound: Mutex<HubInbound>,
     /// Per-peer outbound queue handles, replaced as connections come and go.
-    outbound: RwLock<HashMap<SocketAddr, mpsc::Sender<Buf>>>,
+    outbound: RwLock<HashMap<SocketAddr, Outbound>>,
     /// Per-peer teardown handles for [`TcpHub::force_reset`].
     aborts: RwLock<HashMap<SocketAddr, Arc<ConnAbort>>>,
     /// Per-connection settings; see [`TcpOptions`].
@@ -1891,7 +1912,7 @@ impl TcpHub {
                         let conn_opts = hub.opts.clone();
                         let padding = conn_opts.padding;
 
-                        let (out_tx, out_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
+                        let (out_tx, hi_rx, lo_rx) = Outbound::new_pair();
                         hub.outbound.write().await.insert(peer, out_tx);
 
                         let hub3 = Arc::clone(&hub);
@@ -1918,7 +1939,8 @@ impl TcpHub {
                         });
                         tokio::spawn(tcp_write_loop(
                             writer,
-                            out_rx,
+                            hi_rx,
+                            lo_rx,
                             abort.signal(),
                             padding,
                         ));
@@ -1997,7 +2019,7 @@ impl TcpHub {
         peers: &[SocketAddr],
         preferred: SocketAddr,
         hint: Option<FlowHint>,
-    ) -> Option<mpsc::Sender<Buf>> {
+    ) -> Option<Outbound> {
         let outbound = self.outbound.read().await;
         let live = live_peers(peers, |p| outbound.contains_key(p));
 
@@ -2065,8 +2087,8 @@ impl TcpHub {
         hint: Option<FlowHint>,
     ) -> std::io::Result<()> {
         match self.choose_tx(peers, preferred, hint).await {
-            Some(tx) => {
-                if tx.send(wire).await.is_err() {
+            Some(out) => {
+                if out.send(wire).await.is_err() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "tcp outbound task is gone",
@@ -2108,7 +2130,7 @@ impl TcpHub {
 ///
 /// Shared with each subflow's supervisor task so it can publish a fresh sender
 /// after a reconnect without the relay loops noticing anything but a brief gap.
-type Slots = Arc<RwLock<Vec<Option<mpsc::Sender<Buf>>>>>;
+type Slots = Arc<RwLock<Vec<Option<Outbound>>>>;
 
 /// Client-side TCP carrier: `subflows` parallel connections to the server.
 ///
@@ -2165,7 +2187,7 @@ impl TcpClient {
         let subflows = subflows.max(1);
         let (inbound_tx, inbound_rx) = mpsc::channel(TCP_INBOUND_DEPTH);
 
-        let mut slots: Vec<Option<mpsc::Sender<Buf>>> = Vec::with_capacity(subflows);
+        let mut slots: Vec<Option<Outbound>> = Vec::with_capacity(subflows);
         let mut readers: Vec<tokio::task::JoinHandle<std::io::Result<()>>> =
             Vec::with_capacity(subflows);
         let mut local = None;
@@ -2234,7 +2256,7 @@ impl TcpClient {
         inbound_tx: &mpsc::Sender<Vec<(usize, Buf)>>,
         opts: TcpOptions,
     ) -> std::io::Result<(
-        mpsc::Sender<Buf>,
+        Outbound,
         Option<SocketAddr>,
         tokio::task::JoinHandle<std::io::Result<()>>,
     )> {
@@ -2254,10 +2276,11 @@ impl TcpClient {
         let abort = Arc::new(ConnAbort::new());
         let padding = opts.padding;
 
-        let (out_tx, out_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
+        let (out_tx, hi_rx, lo_rx) = Outbound::new_pair();
         tokio::spawn(tcp_write_loop(
             writer,
-            out_rx,
+            hi_rx,
+            lo_rx,
             abort.signal(),
             padding,
         ));
@@ -2306,7 +2329,7 @@ impl TcpClient {
     }
 
     /// Pick the outbound sender for one frame, under a single read lock.
-    async fn choose_slot(&self, hint: FlowHint) -> Option<mpsc::Sender<Buf>> {
+    async fn choose_slot(&self, hint: FlowHint) -> Option<Outbound> {
         let n = self.subflows.max(1);
         let every = rotate_every(
             self.rotate_ordered,
@@ -2353,8 +2376,8 @@ impl TcpClient {
             ));
         }
         match self.choose_slot(hint).await {
-            Some(tx) => {
-                if tx.send(wire).await.is_err() {
+            Some(out) => {
+                if out.send(wire).await.is_err() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
                         "tcp outbound task is gone",
@@ -2400,11 +2423,11 @@ impl TcpClient {
                 ),
             ));
         }
-        let senders: Vec<mpsc::Sender<Buf>> = {
+        let senders: Vec<Outbound> = {
             let outbound = self.outbound.read().await;
             outbound.iter().filter_map(|s| s.as_ref().cloned()).collect()
         };
-        for tx in senders {
+        for out in senders {
             let mut b = self.pool.take();
             if wire.len() > b.capacity() {
                 return Err(std::io::Error::new(
@@ -2414,7 +2437,7 @@ impl TcpClient {
             }
             b.as_mut_slice()[..wire.len()].copy_from_slice(wire);
             b.set_len(wire.len());
-            if tx.send(b).await.is_err() {
+            if out.send(b).await.is_err() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
                     "tcp outbound task is gone",
@@ -3359,45 +3382,45 @@ mod tests {
         crate::net::refresh_tcp_quickack(-1);
     }
 
-    /// A QUIC ACK queued behind a full data batch must go out **first**, while
-    /// the bulk frames keep their exact original order. Both properties matter:
-    /// priority without stability is just reordering, which QUIC reads as loss.
+    /// A QUIC ACK enqueued **after** a full bulk backlog must go out before
+    /// that backlog, while the bulk frames keep their exact order. Both
+    /// properties matter: priority without stability is just reordering, which
+    /// QUIC reads as loss. This exercises `Outbound::send` too — the previous
+    /// "partition inside the writer" fix could not pass it, because a single
+    /// FIFO channel had already put the ACK behind the bulk frames.
     #[tokio::test]
-    async fn small_frames_jump_ahead_without_reordering_bulk() {
+    async fn high_priority_queue_beats_a_full_bulk_backlog() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let mut peer = TcpStream::connect(listener.local_addr().expect("addr"))
             .await
             .expect("connect");
         let (server, _) = listener.accept().await.expect("accept");
 
-        let (tx, rx) = mpsc::channel(128);
-        let pool = BufPool::new(2048, 32, 64);
+        let (out, hi_rx, lo_rx) = Outbound::new_pair();
+        let pool = BufPool::new(2048, 64, 128);
         let make = |n: usize, fill: u8| {
             let mut b = pool.take();
             b.as_mut_slice()[..n].fill(fill);
             b.set_len(n);
             b
         };
-        // Fill the channel *before* starting the writer so one `recv_many`
-        // sees the whole picture: 10 bulk frames, one ACK, then 2 more bulk.
+        // Fill the LOW channel first, then enqueue the ACK on HIGH. With one
+        // FIFO channel this ACK would be frame #13; with `Outbound::send`
+        // it must be frame #1.
         let mut expected_bulk = Vec::new();
-        for i in 0..10u8 {
+        for i in 0..12u8 {
             let fill = 0xa0 + i;
             expected_bulk.push(fill);
-            tx.send(make(1200, fill)).await.expect("send bulk");
+            assert!(out.send(make(1200, fill)).await.is_ok(), "send bulk");
         }
-        tx.send(make(40, 0x55)).await.expect("send ack");
-        for i in 10..12u8 {
-            let fill = 0xa0 + i;
-            expected_bulk.push(fill);
-            tx.send(make(1200, fill)).await.expect("send bulk");
-        }
-        drop(tx);
+        assert!(out.send(make(40, 0x55)).await.is_ok(), "send ack");
+        drop(out);
 
         let abort = Arc::new(Notify::new());
         let handle = tokio::spawn(tcp_write_loop(
             SharedWrite(Arc::new(server)),
-            rx,
+            hi_rx,
+            lo_rx,
             abort.clone(),
             0,
         ));
@@ -3423,10 +3446,42 @@ mod tests {
         }
     }
 
-    /// The cooperative-yield constant must stay tied to the batch size, or a
-    /// processor can again retire hundreds of packets without yielding.
+    /// `Outbound::send` must classify by size: ACK/ICMP/control on `hi`,
+    /// full-size tunnel datagrams on `lo`, and `backlog()` must only see `lo`.
     #[test]
-    fn pace_yield_matches_batch_size() {
-        assert_eq!(crate::batch::PACE_YIELD_FRAMES, crate::batch::BATCH_MAX);
+    fn outbound_classifies_and_counts_only_bulk_backlog() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let (out, mut hi_rx, mut lo_rx) = Outbound::new_pair();
+            let pool = BufPool::new(2048, 32, 64);
+            let make = |n: usize| {
+                let mut b = pool.take();
+                b.as_mut_slice()[..n].fill(0xab);
+                b.set_len(n);
+                b
+            };
+            assert_eq!(out.backlog(), 0);
+            assert!(out.send(make(40)).await.is_ok(), "ack");
+            assert_eq!(out.backlog(), 0, "hi frames are not bulk backlog");
+            assert!(out.send(make(1200)).await.is_ok(), "bulk");
+            assert_eq!(out.backlog(), 1);
+            assert_eq!(hi_rx.recv().await.expect("hi").len(), 40);
+            assert_eq!(lo_rx.recv().await.expect("lo").len(), 1200);
+            assert_eq!(out.backlog(), 0);
+        });
+    }
+
+    /// The small/large split must be unambiguous at the tunnel MTU: even with
+    /// maximum padding a QUIC ACK or ICMP reply stays under the threshold,
+    /// while a full inner datagram is far above it.
+    #[test]
+    fn small_frame_threshold_separates_ack_from_data() {
+        // Worst-case small frame: a 98-byte ICMP echo plus AEAD salt (16) +
+        // tag (16), obfuscation header, framing (prefix + pad byte) and the
+        // maximum 255 padding bytes. Still comfortably under 512.
+        let worst_small = 98 + 16 + 16 + 32 + TCP_LEN_PREFIX + TCP_PAD_LEN + MAX_PADDING;
+        assert!(worst_small <= SMALL_FRAME_MAX, "ACK/ICMP would be misclassified");
+        // Captures show full QUIC data frames at ~1250 bytes before framing.
+        assert!(1200 > SMALL_FRAME_MAX, "bulk data would be misclassified");
     }
 }

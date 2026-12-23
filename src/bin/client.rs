@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use shadowvpn::batch::{fan_out, BATCH_DRAIN_TIMEOUT, BATCH_MAX, BATCH_RECV, PACE_YIELD_FRAMES};
+use shadowvpn::batch::{fan_out, BATCH_DRAIN_TIMEOUT, BATCH_MAX, BATCH_RECV};
 use shadowvpn::config::{ClientArgs, ClientConfig, TunConfig};
 use shadowvpn::crypto::{decrypt_into, encrypt_into, encrypt_packet, Cipher};
 use shadowvpn::magic::{apply_push, PeerTable};
@@ -161,8 +161,8 @@ async fn run(mut cfg: ClientConfig) -> Result<()> {
             info!("TCP quickack   : renewed per inbound read (no delayed-ACK stalls)");
         }
         info!(
-            "TCP ack priority: frames <= {} B go before bulk data ({} KiB write cap)",
-            shadowvpn::transport::SMALL_FRAME_MAX, 64
+            "TCP ack priority: frames <= {} B use a separate high-priority queue",
+            shadowvpn::transport::SMALL_FRAME_MAX
         );
         if cfg.udp_rotate_every == 0 {
             info!(
@@ -978,15 +978,6 @@ async fn net_to_tun(
             if rx.recv_many(&mut queue, BATCH_RECV).await == 0 {
                 return Ok(());
             }
-            // A single wake-up can retire `BATCH_RECV * BATCH_MAX` packets.
-            // When the TUN fd stays writable, that whole run is a sequence of
-            // immediately-ready awaits and the task never yields the runtime
-            // worker: keepalives, ACK sends and the carrier reader starve for
-            // the duration, which is exactly the ON/OFF shape seen in the
-            // captures (a multi-megabyte dump, then a long pause). Give the
-            // scheduler a slice every so often without adding any latency to
-            // sparse traffic.
-            let mut paced = 0usize;
             for batch in queue.drain(..) {
             for pkt in batch {
             let n = pkt.len();
@@ -1064,11 +1055,6 @@ async fn net_to_tun(
                 "net->tun: {n} bytes datagram -> {} bytes plaintext",
                 plaintext.len()
             );
-            paced += 1;
-            if paced >= PACE_YIELD_FRAMES {
-                paced = 0;
-                tokio::task::yield_now().await;
-            }
             }
             }
         }

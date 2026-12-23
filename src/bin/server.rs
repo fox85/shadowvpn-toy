@@ -38,7 +38,7 @@ use log::{debug, error, info, warn};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use shadowvpn::batch::{fan_out, BATCH_DRAIN_TIMEOUT, BATCH_MAX, BATCH_RECV, PACE_YIELD_FRAMES};
+use shadowvpn::batch::{fan_out, BATCH_DRAIN_TIMEOUT, BATCH_MAX, BATCH_RECV};
 use shadowvpn::assign::{Assigner, Lease};
 use shadowvpn::config::{ServerArgs, ServerConfig};
 use shadowvpn::crypto::{decrypt_into, decrypt_packet, encrypt_into};
@@ -637,10 +637,6 @@ async fn udp_to_tun(
         let mut batches: Vec<Vec<(SocketAddr, Buf)>> = Vec::with_capacity(BATCH_RECV);
         // Flat drain buffer, reused every wakeup so it stops allocating.
         let mut queue: Vec<(SocketAddr, Buf)> = Vec::new();
-        // See [`PACE_YIELD_FRAMES`]: one wakeup can retire hundreds of packets
-        // through a sequence of immediately-ready awaits, starving the
-        // keepalive and ACK tasks on this runtime worker.
-        let mut paced = 0usize;
         loop {
             batches.clear();
             // One wakeup, many batches, many packets: this is the point of
@@ -655,11 +651,6 @@ async fn udp_to_tun(
             // preserved, which is what keeps a connection's packets in order.
             // (`pop()` would reverse them.)
         for (peer, pkt) in queue.drain(..) {
-            paced += 1;
-            if paced >= PACE_YIELD_FRAMES {
-                paced = 0;
-                tokio::task::yield_now().await;
-            }
             let n = pkt.len();
 
             // De-obfuscate when enabled; a packet that doesn't match the configured
@@ -919,7 +910,6 @@ async fn tun_to_udp(
         tasks.spawn(async move {
         let mut batches: Vec<Vec<Buf>> = Vec::with_capacity(BATCH_RECV);
         let mut queue: Vec<Buf> = Vec::new();
-        let mut paced = 0usize;
         loop {
             batches.clear();
             if rx.recv_many(&mut batches, BATCH_RECV).await == 0 {
@@ -929,11 +919,6 @@ async fn tun_to_udp(
                 queue.extend(b);
             }
         for mut pkt in queue.drain(..) {
-            paced += 1;
-            if paced >= PACE_YIELD_FRAMES {
-                paced = 0;
-                tokio::task::yield_now().await;
-            }
             let n = pkt.len();
             let now = Instant::now();
 
@@ -1405,8 +1390,8 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
             info!("  TCP quickack  : renewed per inbound read (no delayed-ACK stalls)");
         }
         info!(
-            "  TCP ack prio  : frames <= {} B go before bulk data ({} KiB write cap)",
-            shadowvpn::transport::SMALL_FRAME_MAX, 64
+            "  TCP ack prio  : frames <= {} B use a separate high-priority queue",
+            shadowvpn::transport::SMALL_FRAME_MAX
         );
         if cfg.tcp_rotate_every == 0 {
             info!("  ordered flows : PINNED to one subflow (no reordering)");
