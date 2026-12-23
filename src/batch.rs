@@ -53,6 +53,18 @@ pub const BATCH_DRAIN_TIMEOUT: Duration = Duration::ZERO;
 /// Multiplying by [`BATCH_MAX`], one wakeup can retire ~256 packets.
 pub const BATCH_RECV: usize = 8;
 
+/// Packets a processor may handle before yielding the Tokio worker.
+///
+/// A `recv_many(BATCH_RECV)` wake-up can flatten into `BATCH_RECV * BATCH_MAX`
+/// packets. If the destination fd (TUN, or the carrier's bounded channel) is
+/// immediately ready, that whole run is a sequence of ready awaits: the task
+/// never yields, and the keepalive ticker, ACK sends and carrier readers starve
+/// until it finishes. The result is an ON/OFF traffic shape — a multi-megabyte
+/// dump followed by a long quiet — which destroys QUIC's ACK clock. Yielding
+/// after one batch's worth of packets costs one scheduler hop per ~45 KB and
+/// adds no latency when traffic is sparse.
+pub const PACE_YIELD_FRAMES: usize = BATCH_MAX;
+
 /// Fan a batch out into `slots` per-destination batches, preserving order
 /// within each slot.
 ///

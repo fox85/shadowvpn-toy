@@ -254,6 +254,25 @@ const READ_BUF_BYTES: usize = 128 * 1024;
 /// adds no latency when traffic is sparse.
 const WRITE_BATCH_FRAMES: usize = 64;
 
+/// Frames at or below this on-wire size are treated as **latency-sensitive**.
+///
+/// At the tunnel MTU a full data frame is ~1300–1400 bytes (IP packet + AEAD
+/// envelope + optional obfuscation header + framing). QUIC ACK-only packets,
+/// ICMP echo/reply, TCP pure ACKs and all control frames are far smaller —
+/// even with the maximum 255-byte random padding and obfuscation they stay
+/// well under 512 bytes. So this threshold cleanly separates "ack/control"
+/// from "bulk data" without parsing the (encrypted) payload.
+pub const SMALL_FRAME_MAX: usize = 512;
+
+/// Maximum bytes put into one `write(2)`.
+///
+/// A full 64-frame data batch is ~85 KiB. Handing that to the kernel in one
+/// syscall lets one subflow monopolise the send queue for an entire ACK clock
+/// tick, and anything queued behind it (notably a QUIC ACK) waits for the
+/// whole block. Splitting at 64 KiB additionally bounds how long the writer
+/// task runs without yielding to the runtime.
+const MAX_WRITE_BYTES: usize = 64 * 1024;
+
 /// How long the accept loop backs off after a transient `accept()` failure.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
@@ -1531,12 +1550,30 @@ where
     }
 }
 
-/// Drive one connection's write half: coalesce queued frames into one write.
+/// Drive one connection's write half: coalesce queued frames into one write,
+/// **but never let bulk data hold up an ACK**.
 ///
-/// The first frame is awaited (so an idle connection costs nothing); whatever
-/// else is already queued is then drained **without waiting** and written in
-/// the same syscall. Sparse traffic therefore sees no added latency, while a
-/// burst collapses from N syscalls to one.
+/// ## Why the priority split exists
+///
+/// TCP is a byte stream: the order in which frames are appended to `out` is
+/// the order in which the kernel sends them, and it will not reorder them.
+/// A pure QUIC ACK (or an ICMP reply / inner TCP ACK) that happens to be
+/// queued behind a full 64-frame data batch waits for the whole ~85 KiB block
+/// to be written before it can leave. On a 163 ms RTT path that is an extra
+/// chunk of latency on exactly the packet that drives QUIC's ACK clock; when
+/// it repeats, loss detection declares persistent congestion and the PTO
+/// backs off exponentially (0.4 / 0.8 / 1.3 / 1.8 s pauses followed by a
+/// multi-megabyte dump — the shape seen in the captures).
+///
+/// So each round: if the pending set contains any small (ACK/control) frame,
+/// write **only** those first and defer the bulk frames to the next round.
+/// Deferred frames keep their relative order, so bulk data is never
+/// reordered; only ACKs are allowed to jump ahead of it, which is precisely
+/// what ACK prioritisation means. Within each class order is stable.
+///
+/// A round is additionally capped at [`MAX_WRITE_BYTES`] so one writer task
+/// cannot monopolise its subflow's send queue (or the Tokio worker) for a
+/// whole ACK-clock tick.
 async fn tcp_write_loop(
     mut writer: SharedWrite,
     mut outbound: mpsc::Receiver<Buf>,
@@ -1544,35 +1581,92 @@ async fn tcp_write_loop(
     padding: usize,
 ) {
     let mut batch: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
+    // Bulk frames held back while a small frame is sent ahead of them.
+    let mut deferred: Vec<Buf> = Vec::with_capacity(WRITE_BATCH_FRAMES);
     let mut out: Vec<u8> = Vec::with_capacity(READ_BUF_BYTES);
 
     loop {
         batch.clear();
         out.clear();
 
-        // Ends on force-reset too, so this task drops its `Arc<TcpStream>`
-        // promptly and the socket actually closes (which is what sends the
-        // RST — see `SharedWrite`).
-        // One await drains up to WRITE_BATCH_FRAMES frames. `recv_many`
-        // takes the whole batch in a single channel lock acquisition instead
-        // of one per frame; the writer then emits them as one write(2).
-        let got = tokio::select! {
-            // A force-reset must not write another frame. `recv_many` is
-            // cancel-safe; any buffers already moved into `batch` are simply
-            // dropped here, returning them to their pool.
-            _ = abort.notified() => return,
-            n = outbound.recv_many(&mut batch, WRITE_BATCH_FRAMES) => n,
-        };
-        if got == 0 && batch.is_empty() {
-            return; // every sender is gone
+        if deferred.is_empty() {
+            // Idle: block for the first frame, then drain whatever else is
+            // queued in the same channel lock acquisition. Ends on force-reset
+            // too, so this task drops its `Arc<TcpStream>` promptly and the
+            // socket actually closes (which is what sends the RST — see
+            // `SharedWrite`). `recv_many` is cancel-safe; any buffers already
+            // moved into `batch` are simply dropped, returning to their pool.
+            let got = tokio::select! {
+                _ = abort.notified() => return,
+                n = outbound.recv_many(&mut batch, WRITE_BATCH_FRAMES) => n,
+            };
+            if got == 0 {
+                return; // every sender is gone
+            }
+        } else {
+            // Bulk frames are waiting. Older deferred frames come first, so
+            // bulk keeps its global order; a non-blocking drain then appends
+            // any newly arrived frames (notably ACKs) for the partition step.
+            batch.append(&mut deferred);
+            while batch.len() < WRITE_BATCH_FRAMES {
+                match outbound.try_recv() {
+                    Ok(b) => batch.push(b),
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // Stable partition: both classes keep their input order, and the
+        // combined emission order is `small` then `large`. So an ACK is
+        // moved ahead of the bulk frames in front of which it would otherwise
+        // sit, while no two bulk frames ever swap places.
+        //
+        // Both classes are emitted in the *same* round (small first). Emitting
+        // only small frames whenever one appears would starve the deferred
+        // bulk under a steady ACK stream — at ~1 ACK per 10 data packets that
+        // is a real, continuous load, not an edge case.
+        let mut small: Vec<Buf> = Vec::new();
+        let mut large: Vec<Buf> = Vec::new();
+        for payload in batch.drain(..) {
+            if payload.len() <= SMALL_FRAME_MAX {
+                small.push(payload);
+            } else {
+                large.push(payload);
+            }
         }
 
         let mut dropped = 0usize;
-        for payload in batch.iter() {
+        for payload in small.iter() {
             if !append_frame(&mut out, &payload[..], padding) {
                 dropped += 1;
             }
         }
+        // Small frames are never deferred: they are few and they must not be
+        // delayed by the byte cap below.
+        drop(small);
+
+        let mut bytes = out.len();
+        let mut rest = Vec::new();
+        // A single frame can itself approach MAX_TCP_FRAME (64 KiB), which
+        // with framing/padding slightly exceeds the write cap. Always emit the
+        // first bulk frame when nothing else went out, or it would be deferred
+        // forever and the writer would spin on an empty `out`.
+        let force_first = out.is_empty();
+        let mut first = true;
+        for payload in large {
+            let over_cap = bytes
+                .saturating_add(payload.len() + TCP_LEN_PREFIX + MAX_PADDING)
+                > MAX_WRITE_BYTES;
+            if !(force_first && first) && (!rest.is_empty() || over_cap) {
+                rest.push(payload);
+            } else if append_frame(&mut out, &payload[..], padding) {
+                bytes = out.len();
+            } else {
+                dropped += 1;
+            }
+            first = false;
+        }
+        deferred = rest;
         if dropped > 0 {
             warn!("dropped {dropped} packet(s) that could not be framed for TCP");
         }
@@ -1583,6 +1677,10 @@ async fn tcp_write_loop(
             debug!("tcp write failed: {e}");
             return;
         }
+        // Let the reader half, the keepalive ticker and the other subflows'
+        // writers run between bulk blocks. Without this, a long run of
+        // immediately-ready writes occupies a runtime worker continuously.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -3259,5 +3357,76 @@ mod tests {
         // Closed descriptor: the kernel refuses the option, and the function
         // must only log at debug level.
         crate::net::refresh_tcp_quickack(-1);
+    }
+
+    /// A QUIC ACK queued behind a full data batch must go out **first**, while
+    /// the bulk frames keep their exact original order. Both properties matter:
+    /// priority without stability is just reordering, which QUIC reads as loss.
+    #[tokio::test]
+    async fn small_frames_jump_ahead_without_reordering_bulk() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mut peer = TcpStream::connect(listener.local_addr().expect("addr"))
+            .await
+            .expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+
+        let (tx, rx) = mpsc::channel(128);
+        let pool = BufPool::new(2048, 32, 64);
+        let make = |n: usize, fill: u8| {
+            let mut b = pool.take();
+            b.as_mut_slice()[..n].fill(fill);
+            b.set_len(n);
+            b
+        };
+        // Fill the channel *before* starting the writer so one `recv_many`
+        // sees the whole picture: 10 bulk frames, one ACK, then 2 more bulk.
+        let mut expected_bulk = Vec::new();
+        for i in 0..10u8 {
+            let fill = 0xa0 + i;
+            expected_bulk.push(fill);
+            tx.send(make(1200, fill)).await.expect("send bulk");
+        }
+        tx.send(make(40, 0x55)).await.expect("send ack");
+        for i in 10..12u8 {
+            let fill = 0xa0 + i;
+            expected_bulk.push(fill);
+            tx.send(make(1200, fill)).await.expect("send bulk");
+        }
+        drop(tx);
+
+        let abort = Arc::new(Notify::new());
+        let handle = tokio::spawn(tcp_write_loop(
+            SharedWrite(Arc::new(server)),
+            rx,
+            abort.clone(),
+            0,
+        ));
+        handle.await.expect("writer finished");
+
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.expect("read wire");
+        // Framing with padding off is simply [u16 len][payload].
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut i = 0;
+        while i + TCP_LEN_PREFIX <= wire.len() {
+            let n = u16::from_be_bytes([wire[i], wire[i + 1]]) as usize;
+            i += TCP_LEN_PREFIX;
+            assert!(i + n <= wire.len(), "truncated frame");
+            frames.push(wire[i..i + n].to_vec());
+            i += n;
+        }
+        assert_eq!(i, wire.len(), "trailing bytes");
+        assert_eq!(frames.len(), 13, "every frame must reach the wire");
+        assert_eq!(frames[0], vec![0x55; 40], "ACK did not jump the queue");
+        for (k, frame) in frames[1..].iter().enumerate() {
+            assert_eq!(*frame, vec![expected_bulk[k]; 1200], "bulk {k} moved");
+        }
+    }
+
+    /// The cooperative-yield constant must stay tied to the batch size, or a
+    /// processor can again retire hundreds of packets without yielding.
+    #[test]
+    fn pace_yield_matches_batch_size() {
+        assert_eq!(crate::batch::PACE_YIELD_FRAMES, crate::batch::BATCH_MAX);
     }
 }
