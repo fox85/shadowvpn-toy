@@ -53,6 +53,16 @@ pub const BATCH_DRAIN_TIMEOUT: Duration = Duration::ZERO;
 /// Multiplying by [`BATCH_MAX`], one wakeup can retire ~256 packets.
 pub const BATCH_RECV: usize = 8;
 
+/// How long a relay processor waits before retrying frames that were held
+/// back by a full outbound channel.
+///
+/// A retry must not **block on the inbound channel** (the writer drains the
+/// outbound queue independently, so no new inbound frame is required to make
+/// progress), and it must not spin. 1 ms is far below the ~165 ms carrier
+/// RTT, so it adds no perceptible latency while giving the writer time to
+/// hand a batch to the kernel.
+pub const BATCH_RETRY_DELAY: Duration = Duration::from_millis(1);
+
 /// Fan a batch out into `slots` per-destination batches, preserving order
 /// within each slot.
 ///

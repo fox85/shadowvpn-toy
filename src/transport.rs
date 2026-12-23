@@ -1012,6 +1012,33 @@ impl Outbound {
         }
     }
 
+    /// Enqueue **without ever awaiting** on a full channel.
+    ///
+    /// The relay processors use this. `send().await` on a full `lo` channel
+    /// would stall the whole processor, and with it the several hundred frames
+    /// it has already flattened into its local queue — including the ACKs and
+    /// ICMP replies sitting behind the bulk frames. That is what produced the
+    /// RTT ladder (165 / 330 / 495 / 660 ms) and the "one dump per RTT" shape
+    /// in the captures. `WouldBlock` tells the caller to keep the *plaintext*
+    /// packet and retry on the next round, so backpressure no longer becomes
+    /// an ordering barrier.
+    fn try_send(&self, wire: Buf) -> std::io::Result<()> {
+        let tx = if wire.len() <= SMALL_FRAME_MAX {
+            &self.hi
+        } else {
+            &self.lo
+        };
+        match tx.try_send(wire) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+    }
+
     /// Bulk frames waiting behind this subflow's writer.
     ///
     /// Only `lo` counts: `hi` carries sparse ACKs and control frames, whose
@@ -2103,6 +2130,21 @@ impl TcpHub {
         }
     }
 
+    /// [`TcpHub::queue_buf`] without awaiting on a full outbound channel.
+    /// `WouldBlock` is backpressure, not an error: the caller keeps the packet.
+    async fn try_queue_buf(
+        &self,
+        wire: Buf,
+        peers: &[SocketAddr],
+        preferred: SocketAddr,
+        hint: Option<FlowHint>,
+    ) -> std::io::Result<()> {
+        match self.choose_tx(peers, preferred, hint).await {
+            Some(out) => out.try_send(wire),
+            None => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
     /// Queue `wire` from the control path (keepalive, Assign, route pushes).
     /// These are rare and small, so one pooled copy is cheaper than threading
     /// a buffer pool through every control-message producer.
@@ -2392,6 +2434,15 @@ impl TcpClient {
         }
     }
 
+    /// [`TcpClient::send_hint_buf`] without awaiting on a full outbound
+    /// channel. `WouldBlock` is backpressure; `BrokenPipe` means reconnecting.
+    async fn try_send_hint_buf(&self, wire: Buf, hint: FlowHint) -> std::io::Result<()> {
+        match self.choose_slot(hint).await {
+            Some(out) => out.try_send(wire),
+            None => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
     /// Queue `wire` from the control path (keepalive, Assign, DNS replies).
     /// Rare and small: one pooled copy here keeps the control producers simple.
     async fn send_hint(&self, wire: &[u8], hint: FlowHint) -> std::io::Result<()> {
@@ -2610,6 +2661,42 @@ impl Transport {
             Transport::TcpClient(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "a TCP client addresses one server; use send_buf_hint",
+            )),
+        }
+    }
+
+    /// Non-blocking counterpart of [`Transport::send_buf_to_hint`] for the
+    /// server's relay processor. On `WouldBlock` the caller retains the
+    /// plaintext packet and retries next round, so a full bulk queue cannot
+    /// hold up the ACK/ICMP frames behind it in the processor's local queue.
+    pub async fn try_send_buf_to_hint(
+        &self,
+        wire: Buf,
+        peers: &[SocketAddr],
+        preferred: SocketAddr,
+        hint: Option<FlowHint>,
+    ) -> std::io::Result<()> {
+        match self {
+            Transport::Udp { socket } => socket.send_to(&wire[..], &preferred).await.map(|_| ()),
+            Transport::TcpServer(hub) => {
+                hub.try_queue_buf(wire, peers, preferred, hint).await
+            }
+            Transport::TcpClient(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a TCP client addresses one server; use try_send_buf_hint",
+            )),
+        }
+    }
+
+    /// Non-blocking counterpart of [`Transport::send_buf_hint`] for the
+    /// client's relay processor. Same `WouldBlock` / `BrokenPipe` contract.
+    pub async fn try_send_buf_hint(&self, wire: Buf, hint: FlowHint) -> std::io::Result<()> {
+        match self {
+            Transport::Udp { socket } => socket.send(&wire[..]).await.map(|_| ()),
+            Transport::TcpClient(client) => client.try_send_hint_buf(wire, hint).await,
+            Transport::TcpServer(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a TCP server must address a specific peer; use try_send_buf_to_hint",
             )),
         }
     }
@@ -3469,6 +3556,40 @@ mod tests {
             assert_eq!(lo_rx.recv().await.expect("lo").len(), 1200);
             assert_eq!(out.backlog(), 0);
         });
+    }
+
+    /// The decisive regression: when the bulk channel is completely full,
+    /// `try_send` must report `WouldBlock` for bulk frames **and still accept
+    /// an ACK**. The relay processors use this to keep ACK/ICMP frames moving
+    /// while deferring bulk frames; if a full `lo` blocked `hi` too, the RTT
+    /// ladder would come straight back.
+    #[tokio::test]
+    async fn full_bulk_channel_still_accepts_high_priority_frames() {
+        let (out, _hi_rx, _lo_rx) = Outbound::new_pair();
+        let pool = BufPool::new(2048, TCP_CHANNEL_DEPTH + 8, TCP_CHANNEL_DEPTH + 8);
+        let make = |n: usize, fill: u8| {
+            let mut b = pool.take();
+            b.as_mut_slice()[..n].fill(fill);
+            b.set_len(n);
+            b
+        };
+        for _ in 0..TCP_CHANNEL_DEPTH {
+            assert!(out.try_send(make(1200, 0xa5)).is_ok(), "filling lo");
+        }
+        assert_eq!(out.backlog(), TCP_CHANNEL_DEPTH);
+        let err = out.try_send(make(1200, 0xa5)).expect_err("lo must be full");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        // ACK / ICMP must still get through on the independent `hi` channel.
+        assert!(out.try_send(make(40, 0x55)).is_ok(), "hi blocked by full lo");
+        assert_eq!(out.backlog(), TCP_CHANNEL_DEPTH, "hi is not bulk backlog");
+    }
+
+    /// Backpressure retries must be far below one carrier RTT (~165 ms), or
+    /// the retry loop itself becomes the next RTT-scale stall.
+    #[test]
+    fn backpressure_retry_is_sub_rtt() {
+        assert!(crate::batch::BATCH_RETRY_DELAY < Duration::from_millis(10));
+        assert!(!crate::batch::BATCH_RETRY_DELAY.is_zero());
     }
 
     /// The small/large split must be unambiguous at the tunnel MTU: even with

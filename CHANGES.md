@@ -1,3 +1,73 @@
+## 把优先级贯穿整条中继链（01.pcap / 02.pcap 实证）
+
+### 第三轮抓包说了什么
+
+`01.zip` → `01.pcap`（77 MB / 68828 包 / 14.95 s），`02.zip` → `02.pcap`
+（65 MB / 63460 包 / 7.05 s）。这次是**内层 TCP**（port 80 多连接下载），
+不是 QUIC，正好把问题从协议特例中剥离出来。
+
+| 观测 | 01.pcap | 02.pcap |
+|---|---|---|
+| 逐秒吞吐 | 前 7 秒 <1.6 Mbps；之后 20 / 59 / 50 / **123 / 89 / 88 / 91 / 108** Mbps | 101 / 71 / 81 / 37 / **100** / 70 / 73 Mbps |
+| ICMP RTT | 空闲时 7 次稳定 **164.4–166.6 ms**；有吞吐后 **487 / 492 / 737 / 656 / 640 / 439 ms** | **488 / 714 / 246 / 370 / 503 / 490 ms**，只有抓包结束那次回到 164.7 ms |
+| RTT 阶梯 | ≈165 ms 的 1.5 / 3 / 4 / 4.5 倍 | 同上 |
+| 数据形状 | 每 ~166 ms 一次脉冲：100 ms 内 3453 / 3687 / 3894 / **5074** 包（5–7 MB），之后静默 60–100 ms | 100 ms 内 4764 包，静默 ~165 ms |
+| 零窗口 | 2 | 456（全部集中在 6.367 s 的终止瞬态） |
+
+**决定性证据**：ICMP RTT 的坏值全部出现在批量吞吐起来之后，且精确落在
+**≈165 ms（外层载波 RTT）的整数/半整数倍**上。空闲时哪怕隧道没有任何
+吞吐，RTT 都是稳定 165 ms —— 所以「链路慢」「BDP 不够」「窗口不够」
+都不成立；问题纯粹是**小包排在大包后面，排队延迟以 RTT 为单位叠加**。
+吞吐的 ON/OFF 占空比约 40%，若把静默段消掉，瞬时 300+ Mbps 就能变成
+持续吞吐，这正是「期望 200 Mbps 却只有 ~100 Mbps」的由来。
+
+### 为什么上一版的双优先级队列仍然不够
+
+上一版把 `Outbound` 拆成 `hi`/`lo` 两条 channel，解决的是**入队之后**
+的优先级。但抓包证明排队发生在更前面：**relay processor 自己的本地队列**。
+
+三个 processor（客户端 `tun_to_net` worker、服务端 `tun_to_udp` worker、
+两端入站 processor）都用 `recv_many(BATCH_RECV=8)` 一次把 ~256 帧
+**拉平**成单一 `Vec`，然后按到达顺序逐帧处理。只要其中一帧是 bulk 帧且
+`lo` 通道已满，这一帧的 `send().await` 就把整个 processor 卡住，队列里
+排在它后面的所有 ACK / ICMP / 控制帧一起等 —— `Outbound` 的双通道在
+这一层完全看不见它们。每卡一次约一个 ACK-clock tick（≈165 ms），于是
+RTT 呈 165 ms 阶梯、数据呈「攒一批倒一批」的 ON/OFF。
+
+上一版还留了一个放大项：processor 阻塞时不再读上游 channel，
+TUN reader 跟着背压，形成整条链的批同步。
+
+### 本轮改动：优先级 + 非阻塞背压贯穿每一级
+
+* `Outbound::try_send()`：按 `SMALL_FRAME_MAX` 选 `hi`/`lo`，用
+  `mpsc::Sender::try_send` **绝不 await**；满返回 `WouldBlock`，关闭返回
+  `BrokenPipe`。
+* `Transport` 新增 `try_send_buf_hint` / `try_send_buf_to_hint`；
+  `TcpClient::try_send_hint_buf` / `TcpHub::try_queue_buf` 先用现有的
+  `choose_slot` / `choose_tx` 选子流，再非阻塞入队。原有 await 版保留给
+  控制面与 UDP 载波。
+* 三个出站/入站 processor 全部改为**稳定分区**：每轮把拉平的队列按
+  `SMALL_FRAME_MAX` 分成 small / large 两类，先处理 small 再处理 large，
+  两类内部顺序不变 —— 数据永不重排，只有 ACK/ICMP 跳到 bulk 前面。
+* 出站 processor 增加 `deferred_small` / `deferred_large`：
+  `WouldBlock` 时保留**明文帧**（服务端连 `Route`/`FlowHint` 一起保存，
+  避免重复 NAT 改写与分类），1 ms 后重试；`deferred` 在前、新帧在后，
+  全局保序。背压轮**不再吞入新帧**，让拥塞正确传导到 TUN reader，
+  同时保证 `deferred` 有界。
+* `batch.rs` 新增 `BATCH_RETRY_DELAY = 1 ms`（远小于 165 ms RTT，不自旋）。
+* `tcp_write_loop` 保持不变：双通道 `biased` 优先、无字节上限、无强制
+  yield、全速排空。帧格式、padding、加密、子流调度、`SpinTable`、
+  `TCP_NOTSENT_LOWAT`、`chnroute` 模式、UDP 数据面一律未动。
+
+新增 3 个测试，核心是「`lo` 完全填满 512 帧后，bulk 返回 `WouldBlock`
+而 40 B 的 ACK 仍能进 `hi`」——上一版实现没有这个保证。
+`transport.rs` 现 39 个测试。
+
+**验证**：升级后抓包应看到 ICMP RTT 回到 165 ms 单峰（不再有 3×/4× 阶梯）、
+数据脉冲的 165 ms 静默段消失、持续吞吐从 ~100 Mbps 抬到接近瞬时值。
+
+---
+
 ## 撤销上一轮节流修复真正的 FIFO 排队（第二轮抓包实证）
 
 ### 先认错：上一轮是我引入的回归

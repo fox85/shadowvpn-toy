@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use shadowvpn::batch::{fan_out, BATCH_DRAIN_TIMEOUT, BATCH_MAX, BATCH_RECV};
+use shadowvpn::batch::{fan_out, BATCH_DRAIN_TIMEOUT, BATCH_MAX, BATCH_RECV, BATCH_RETRY_DELAY};
 use shadowvpn::config::{ClientArgs, ClientConfig, TunConfig};
 use shadowvpn::crypto::{decrypt_into, encrypt_into, encrypt_packet, Cipher};
 use shadowvpn::magic::{apply_push, PeerTable};
@@ -50,7 +50,7 @@ use shadowvpn::obfs::{self, Obfuscator};
 use shadowvpn::bufpool::{Buf, BufPool};
 use shadowvpn::protocol::{max_datagram_size, max_tcp_wire_size, MAX_IP_PACKET};
 use shadowvpn::state::{default_client_state_path, write_private};
-use shadowvpn::transport::{Transport, MAX_PADDING, MAX_TCP_FRAME};
+use shadowvpn::transport::{Transport, MAX_PADDING, MAX_TCP_FRAME, SMALL_FRAME_MAX};
 use shadowvpn::tun_device::{SubnetRouteGuard, TunDevice};
 
 /// Depth of the hand-off channel between each relay loop's I/O reader and its
@@ -727,93 +727,158 @@ async fn tun_to_net(
         let mut send_failures: u64 = 0;
         let mut batches: Vec<Vec<Buf>> = Vec::with_capacity(BATCH_RECV);
         let mut queue: Vec<Buf> = Vec::new();
+        // Frames held back because an outbound channel was full. Stored as
+        // *plaintext* so no encrypted buffer has to survive a retry, and split
+        // into two classes so ACK/ICMP frames always precede bulk frames even
+        // after a backpressure round.
+        let mut deferred_small: Vec<Buf> = Vec::new();
+        let mut deferred_large: Vec<Buf> = Vec::new();
         loop {
             batches.clear();
-            if rx.recv_many(&mut batches, BATCH_RECV).await == 0 {
-                return Ok(());
+            if deferred_small.is_empty() && deferred_large.is_empty() {
+                if rx.recv_many(&mut batches, BATCH_RECV).await == 0 {
+                    return Ok(());
+                }
+            } else {
+                // Backpressure: the writer drains the outbound queue on its
+                // own, so waiting for a *new inbound* frame would deadlock
+                // progress. Retry only the deferred frames and leave the
+                // inbound channel alone: if the path really is congested,
+                // letting the TUN reader block is the correct propagation of
+                // backpressure (and it keeps `deferred` bounded).
+                tokio::time::sleep(BATCH_RETRY_DELAY).await;
             }
             for b in batches.drain(..) {
                 queue.extend(b);
             }
-        for pkt in queue.drain(..) {
-            // User-mode DNS intercept: IPv4 UDP/53 is answered by the split-DNS
-            // / Magic DNS resolver and written back to TUN, never encrypted.
-            // The resolver's own tunneled upstream queries (tracked by source
-            // port) still take the encrypt path so they reach the real server.
-            if let Some(q) = shadowvpn::policy::classify(&pkt) {
-                let resolver = dns.lock().unwrap().clone();
-                if let Some(resolver) = resolver {
-                    if !resolver.owns_source_port(q.src_port) {
-                        let tun = Arc::clone(&tun_reply);
-                        tokio::spawn(async move {
-                            match resolver.resolve(&q.payload).await {
-                                Some(resp) => {
-                                    let reply = shadowvpn::policy::build_reply(&q, &resp);
-                                    if let Err(e) = tun.send(&reply).await {
-                                        warn!("DNS intercept: failed to write reply to TUN: {e}");
+
+            // Stable partition. `recv_many` flattens up to BATCH_RECV batches
+            // (~256 frames) into one local queue; if that queue were drained
+            // in arrival order, a single bulk frame whose `lo` channel is full
+            // would stall every ACK/ICMP frame behind it. Small frames go
+            // first, and both classes keep their internal order, so bulk data
+            // is never reordered — only ACKs jump ahead of it.
+            let mut small: Vec<Buf> = Vec::new();
+            let mut large: Vec<Buf> = Vec::new();
+            small.append(&mut deferred_small);
+            large.append(&mut deferred_large);
+            for pkt in queue.drain(..) {
+                if pkt.len() <= SMALL_FRAME_MAX {
+                    small.push(pkt);
+                } else {
+                    large.push(pkt);
+                }
+            }
+
+            // Small frames: DNS intercept, encrypt, non-blocking enqueue.
+            for pkt in small.drain(..) {
+                // User-mode DNS intercept: IPv4 UDP/53 is answered by the
+                // split-DNS / Magic DNS resolver and written back to TUN.
+                if let Some(q) = shadowvpn::policy::classify(&pkt) {
+                    let resolver = dns.lock().unwrap().clone();
+                    if let Some(resolver) = resolver {
+                        if !resolver.owns_source_port(q.src_port) {
+                            let tun = Arc::clone(&tun_reply);
+                            tokio::spawn(async move {
+                                match resolver.resolve(&q.payload).await {
+                                    Some(resp) => {
+                                        let reply = shadowvpn::policy::build_reply(&q, &resp);
+                                        if let Err(e) = tun.send(&reply).await {
+                                            warn!("DNS intercept: failed to write reply to TUN: {e}");
+                                        }
                                     }
+                                    None => debug!("DNS intercept: no answer for query"),
                                 }
-                                None => debug!("DNS intercept: no answer for query"),
-                            }
-                        });
+                            });
+                            continue;
+                        }
+                    }
+                }
+                let n = pkt.len();
+                let datagram = match encrypt_into(&out_pool, cipher, &master_key, &pkt) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        warn!("failed to encrypt a {n}-byte packet, dropping: {e}");
                         continue;
                     }
-                }
-            }
-
-            let n = pkt.len();
-
-            // Encrypt this IP packet into one on-wire datagram. A crypto failure
-            // here is non-fatal (skip the packet) — it should not normally happen
-            // since we control the key and input.
-            let datagram = match encrypt_into(&out_pool, cipher, &master_key, &pkt) {
-                Ok(d) => d,
-                Err(e) => {
-                    warn!("failed to encrypt a {n}-byte packet, dropping: {e}");
-                    continue;
-                }
-            };
-
-            // Apply carrier obfuscation (if enabled) just before the wire.
-            let wire = match obfuscator {
-                Some(ref o) => o.wrap_into(&out_pool, &datagram),
-                None => datagram,
-            };
-
-            // Classify the *plaintext*: the AEAD salt makes every ciphertext
-            // look unrelated, so hashing the encrypted bytes would scatter one
-            // inner connection across all subflows and reorder it. This also
-            // tells the scheduler whether reordering is safe — an inner UDP
-            // flow (QUIC is one 5-tuple) may spill to a freer subflow when its
-            // own backs up, an inner TCP stream may not.
-            let hint = shadowvpn::transport::classify(&pkt);
-            // `send_buf_hint` takes the `Buf` by value, so capture the length
-            // before it moves for the debug line below.
-            let wire_len = wire.len();
-
-            // A transient path error drops this packet (the peers' transport
-            // protocols retransmit); anything else is fatal.
-            if let Err(e) = socket.send_buf_hint(wire, hint).await {
-                if is_transient_udp_error(&e) {
-                    send_failures += 1;
-                    if send_failures == 1 {
-                        warn!("transient send error, dropping packets until the path clears: {e}");
-                    } else {
-                        debug!("transient send error #{send_failures}: {e}");
+                };
+                let wire = match obfuscator {
+                    Some(ref o) => o.wrap_into(&out_pool, &datagram),
+                    None => datagram,
+                };
+                // Classify the *plaintext*: the AEAD salt makes every
+                // ciphertext look unrelated.
+                let hint = shadowvpn::transport::classify(&pkt);
+                let wire_len = wire.len();
+                match socket.try_send_buf_hint(wire, hint).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        deferred_small.push(pkt);
+                        continue;
                     }
-                    continue;
+                    Err(e) if is_transient_udp_error(&e) => {
+                        send_failures += 1;
+                        if send_failures == 1 {
+                            warn!("transient send error, dropping packets until the path clears: {e}");
+                        } else {
+                            debug!("transient send error #{send_failures}: {e}");
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e).context("failed to send datagram to server"),
                 }
-                return Err(e).context("failed to send datagram to server");
+                if send_failures > 0 {
+                    info!("send path recovered after {send_failures} dropped packet(s)");
+                    send_failures = 0;
+                }
+                debug!("tun->net: {n} bytes plaintext -> {wire_len} bytes on wire");
             }
-            if send_failures > 0 {
-                info!("send path recovered after {send_failures} dropped packet(s)");
-                send_failures = 0;
+
+            // Bulk frames. On WouldBlock keep this frame and every remaining
+            // one (in order) for the next round, so a full `lo` channel never
+            // becomes an ordering barrier for the small frames above.
+            let mut it = large.drain(..);
+            for pkt in &mut it {
+                let n = pkt.len();
+                let datagram = match encrypt_into(&out_pool, cipher, &master_key, &pkt) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        warn!("failed to encrypt a {n}-byte packet, dropping: {e}");
+                        continue;
+                    }
+                };
+                let wire = match obfuscator {
+                    Some(ref o) => o.wrap_into(&out_pool, &datagram),
+                    None => datagram,
+                };
+                let hint = shadowvpn::transport::classify(&pkt);
+                let wire_len = wire.len();
+                match socket.try_send_buf_hint(wire, hint).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        deferred_large.push(pkt);
+                        deferred_large.extend(it);
+                        break;
+                    }
+                    Err(e) if is_transient_udp_error(&e) => {
+                        send_failures += 1;
+                        if send_failures == 1 {
+                            warn!("transient send error, dropping packets until the path clears: {e}");
+                        } else {
+                            debug!("transient send error #{send_failures}: {e}");
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e).context("failed to send datagram to server"),
+                }
+                if send_failures > 0 {
+                    info!("send path recovered after {send_failures} dropped packet(s)");
+                    send_failures = 0;
+                }
+                debug!("tun->net: {n} bytes plaintext -> {wire_len} bytes on wire");
             }
-            debug!(
-                "tun->net: {n} bytes plaintext -> {wire_len} bytes on wire"
-            );
         }
-        }
+
     });
     }
 
@@ -978,8 +1043,24 @@ async fn net_to_tun(
             if rx.recv_many(&mut queue, BATCH_RECV).await == 0 {
                 return Ok(());
             }
+            // Stable partition before decrypting/writing to the TUN. One
+            // `recv_many` wakeup can flatten ~256 frames, and the TUN fd can
+            // become unwritable mid-run; without this, an ICMP reply or a
+            // pure ACK sitting behind bulk data waits for the whole run.
+            // Both classes keep their internal order, so data is never
+            // reordered — small frames only jump ahead of bulk frames.
+            let mut small: Vec<Buf> = Vec::new();
+            let mut large: Vec<Buf> = Vec::new();
             for batch in queue.drain(..) {
-            for pkt in batch {
+                for pkt in batch {
+                    if pkt.len() <= SMALL_FRAME_MAX {
+                        small.push(pkt);
+                    } else {
+                        large.push(pkt);
+                    }
+                }
+            }
+            for pkt in small.into_iter().chain(large) {
             let n = pkt.len();
 
             // De-obfuscate (if enabled); a packet that doesn't match the configured
@@ -1055,7 +1136,6 @@ async fn net_to_tun(
                 "net->tun: {n} bytes datagram -> {} bytes plaintext",
                 plaintext.len()
             );
-            }
             }
         }
     });
