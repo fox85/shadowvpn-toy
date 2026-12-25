@@ -38,7 +38,7 @@ use log::{debug, error, info, warn};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use shadowvpn::batch::{fan_out, BATCH_DRAIN_TIMEOUT, BATCH_MAX, BATCH_RECV, BATCH_RETRY_DELAY};
+use shadowvpn::batch::{fan_out, BATCH_DRAIN_TIMEOUT, BATCH_MAX, BATCH_RECV};
 use shadowvpn::assign::{Assigner, Lease};
 use shadowvpn::config::{ServerArgs, ServerConfig};
 use shadowvpn::crypto::{decrypt_into, decrypt_packet, encrypt_into};
@@ -53,7 +53,7 @@ use shadowvpn::bufpool::{Buf, BufPool};
 use shadowvpn::protocol::{
     max_datagram_size, max_tcp_frame_size, max_tcp_wire_size, MAX_IP_PACKET,
 };
-use shadowvpn::transport::{FlowHint, Transport, SMALL_FRAME_MAX};
+use shadowvpn::transport::{FlowHint, Transport};
 use shadowvpn::tun_device::TunDevice;
 
 /// One learned inner-IP → UDP mapping, live only within `lease_ttl`.
@@ -647,20 +647,10 @@ async fn udp_to_tun(
             for b in batches.drain(..) {
                 queue.extend(b);
             }
-            // Stable partition: ACK/ICMP/control frames go before bulk data.
-            // Both classes keep their order (`drain` walks front to back;
-            // `pop()` would reverse them), so no connection's packets are
-            // reordered — small frames only jump ahead of bulk frames.
-            let mut small: Vec<(SocketAddr, Buf)> = Vec::new();
-            let mut large: Vec<(SocketAddr, Buf)> = Vec::new();
-            for item in queue.drain(..) {
-                if item.1.len() <= SMALL_FRAME_MAX {
-                    small.push(item);
-                } else {
-                    large.push(item);
-                }
-            }
-        for (peer, pkt) in small.into_iter().chain(large) {
+            // `drain(..)` walks the queue front to back: order within a slot is
+            // preserved, which is what keeps a connection's packets in order.
+            // (`pop()` would reverse them.)
+        for (peer, pkt) in queue.drain(..) {
             let n = pkt.len();
 
             // De-obfuscate when enabled; a packet that doesn't match the configured
@@ -920,110 +910,72 @@ async fn tun_to_udp(
         tasks.spawn(async move {
         let mut batches: Vec<Vec<Buf>> = Vec::with_capacity(BATCH_RECV);
         let mut queue: Vec<Buf> = Vec::new();
-        // Frames held back by a full outbound channel. The `Route`/hint are
-        // saved so a retry does not re-run the NAT rewrite or classifier.
-        let mut deferred_small: Vec<(Buf, Route, FlowHint)> = Vec::new();
-        let mut deferred_large: Vec<(Buf, Route, FlowHint)> = Vec::new();
         loop {
             batches.clear();
-            if deferred_small.is_empty() && deferred_large.is_empty() {
-                if rx.recv_many(&mut batches, BATCH_RECV).await == 0 {
-                    return Ok(());
-                }
-            } else {
-                // Backpressure: the writer drains the outbound queue on its
-                // own, so waiting for a new TUN packet would stall progress.
-                // Retry only deferred frames; leaving the inbound channel
-                // untouched lets real congestion propagate back to the TUN
-                // reader and keeps `deferred` bounded.
-                tokio::time::sleep(BATCH_RETRY_DELAY).await;
+            if rx.recv_many(&mut batches, BATCH_RECV).await == 0 {
+                return Ok(());
             }
             for b in batches.drain(..) {
                 queue.extend(b);
             }
+        for mut pkt in queue.drain(..) {
+            let n = pkt.len();
+            let now = Instant::now();
 
-            // Stable partition: small frames first, bulk second. Without this,
-            // `recv_many` flattens ~256 frames into one queue and a single
-            // bulk frame blocked on a full `lo` channel would stall every
-            // ACK/ICMP frame behind it — the 165/330/495/660 ms RTT ladder.
-            let mut small: Vec<(Buf, Route, FlowHint)> = Vec::new();
-            let mut large: Vec<(Buf, Route, FlowHint)> = Vec::new();
-            small.append(&mut deferred_small);
-            large.append(&mut deferred_large);
-            for mut pkt in queue.drain(..) {
-                let n = pkt.len();
-                let now = Instant::now();
-
-                // Resolve (and, in NAT mode, rewrite) the destination under
-                // the lock. `hint` is classified from the plaintext *before*
-                // encryption: the AEAD salt makes every ciphertext look
-                // unrelated, so classifying afterwards would hash away the
-                // inner 5-tuple this depends on.
-                let hint = shadowvpn::transport::classify(&pkt);
-                let resolved = {
-                    let mut guard = routing.lock().unwrap();
-                    match &mut *guard {
-                        Routing::Learn(state) => {
-                            // Prefer the subflow the client itself would pick,
-                            // so both directions of one inner connection agree.
-                            ip_dst(&pkt).and_then(|dst| {
-                                state
-                                    .learned
-                                    .lookup(dst, hint.hash, now, cfg.lease_ttl)
-                            })
-                        }
-                        Routing::Nat(nat) => nat.egress(pkt.as_mut(), now).map(Route::single),
+            // Resolve (and, in NAT mode, rewrite) the destination under the lock.
+            //
+            // `hint` is classified from the plaintext *before* encryption: the
+            // AEAD salt makes every ciphertext look unrelated, so classifying
+            // afterwards would hash away the inner 5-tuple this depends on.
+            let hint = shadowvpn::transport::classify(&pkt);
+            let resolved = {
+                let mut guard = routing.lock().unwrap();
+                match &mut *guard {
+                    Routing::Learn(state) => {
+                        // Prefer the subflow the client itself would pick, so
+                        // both directions of one inner connection agree.
+                        ip_dst(&pkt).and_then(|dst| {
+                            state
+                                .learned
+                                .lookup(dst, hint.hash, now, cfg.lease_ttl)
+                        })
                     }
-                };
-                let route = match resolved {
-                    Some(route) => route,
-                    None => {
-                        debug!("dropping {n}-byte TUN packet: no known client for its destination");
-                        continue;
-                    }
-                };
-                let item = (pkt, route, hint);
-                if item.0.len() <= SMALL_FRAME_MAX {
-                    small.push(item);
-                } else {
-                    large.push(item);
+                    Routing::Nat(nat) => nat.egress(pkt.as_mut(), now).map(Route::single),
                 }
-            }
+            };
 
-            // Small frames: ACKs, ICMP, control. They go through `hi` and must
-            // never wait behind bulk data.
-            for (pkt, route, hint) in small.drain(..) {
-                if let Err(e) = relay_outbound(
-                    &socket, cipher, &cfg.master_key, &obfuscator, &out_pool,
-                    &pkt, &route, hint,
-                ).await {
-                    if e.kind() == std::io::ErrorKind::WouldBlock {
-                        deferred_small.push((pkt, route, hint));
-                    } else {
-                        warn!("failed to send datagram to {}: {e}", route.preferred);
-                    }
+            let route = match resolved {
+                Some(route) => route,
+                None => {
+                    debug!("dropping {n}-byte TUN packet: no known client for its destination");
+                    continue;
                 }
-            }
+            };
+            let peer = route.preferred;
 
-            // Bulk frames: on WouldBlock keep this frame and every remaining
-            // one in order for the next round.
-            let mut it = large.drain(..);
-            for (pkt, route, hint) in &mut it {
-                match relay_outbound(
-                    &socket, cipher, &cfg.master_key, &obfuscator, &out_pool,
-                    &pkt, &route, hint,
-                ).await {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        deferred_large.push((pkt, route, hint));
-                        deferred_large.extend(it);
-                        break;
-                    }
-                    Err(e) => warn!("failed to send datagram to {}: {e}", route.preferred),
+            let datagram = match encrypt_into(&out_pool, cipher, &cfg.master_key, &pkt) {
+                Ok(d) => d,
+                Err(err) => {
+                    warn!("failed to encrypt packet for {peer}: {err}");
+                    continue;
                 }
+            };
+
+            // Shape the reply to look like a QUIC packet when obfuscation is on.
+            let datagram = match obfuscator {
+                Some(ref o) => o.wrap_into(&out_pool, &datagram),
+                None => datagram,
+            };
+
+            if let Err(err) = socket
+                .send_buf_to_hint(datagram, &route.peers, route.preferred, Some(hint))
+                .await
+            {
+                // A transient send error to one client must not kill the server.
+                warn!("failed to send datagram to {peer}: {err}");
             }
         }
-
+        }
     });
     }
 
@@ -1035,41 +987,6 @@ async fn tun_to_udp(
             r
         }
     }
-}
-
-/// Encrypt one TUN packet and enqueue it **without blocking** on a full
-/// outbound channel.
-///
-/// `WouldBlock` is backpressure, not a failure: the caller keeps the plaintext
-/// packet (and its already-resolved route) and retries next round, so a full
-/// bulk queue cannot hold up the ACK/ICMP frames behind it in the processor's
-/// local queue. Crypto failures are logged and treated as consumed, exactly
-/// as they were on the old send path.
-async fn relay_outbound(
-    socket: &Transport,
-    cipher: shadowvpn::crypto::Cipher,
-    master_key: &[u8],
-    obfuscator: &Option<Arc<Obfuscator>>,
-    pool: &Arc<BufPool>,
-    pkt: &Buf,
-    route: &Route,
-    hint: FlowHint,
-) -> std::io::Result<()> {
-    let datagram = match encrypt_into(pool, cipher, master_key, pkt) {
-        Ok(d) => d,
-        Err(err) => {
-            warn!("failed to encrypt packet for {}: {err}", route.preferred);
-            return Ok(());
-        }
-    };
-    // Shape the reply to look like a QUIC packet when obfuscation is on.
-    let wire = match obfuscator {
-        Some(ref o) => o.wrap_into(pool, &datagram),
-        None => datagram,
-    };
-    socket
-        .try_send_buf_to_hint(wire, &route.peers, route.preferred, Some(hint))
-        .await
 }
 
 /// Handle an authenticated control message (keepalive, mesh, or assign)
@@ -1469,13 +1386,6 @@ fn print_banner(cfg: &ServerConfig, tun_name: &str) {
         shadowvpn::config::report_padding(cfg.padding);
         // `window / RTT` is a hard ceiling for any single client connection.
         shadowvpn::net::log_single_stream_ceiling(cfg.tcp_window);
-        if cfg!(target_os = "linux") {
-            info!("  TCP quickack  : renewed per inbound read (no delayed-ACK stalls)");
-        }
-        info!(
-            "  TCP ack prio  : frames <= {} B use a separate high-priority queue",
-            shadowvpn::transport::SMALL_FRAME_MAX
-        );
         if cfg.tcp_rotate_every == 0 {
             info!("  ordered flows : PINNED to one subflow (no reordering)");
         } else {

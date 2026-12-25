@@ -132,34 +132,6 @@ fingerprint (not merely its length) is folded into the cache key, so any
 reconnect forces exactly one fresh decision. This closes the case where one
 connection dies and its replacement appears **without changing the count**.
 
-**Datagram-shaped frames have a delivery deadline.** This is the one place
-where the TCP carrier deliberately **drops** data.
-
-QUIC's loss recovery is asymmetric: a *clean loss* costs one fast retransmit
-and a small cwnd reduction, while a *latency spike* followed by a burst of
-late packets can trigger PTO exponential backoff and persistent congestion —
-a collapse to a few hundred kbit/s that lasts until the connection is
-destroyed. TCP's reliability manufactures exactly the second shape: one lost
-outer segment produces an RTT-sized hole, then the stalled queue drains as a
-block of **stale** QUIC datagrams that are delivered late and in a lump.
-
-Earlier work on this carrier tried to make every datagram arrive, in order,
-on an aligned subflow. That is the wrong objective on a TCP byte stream — it
-faithfully delivers the stall to the inner protocol. So the datagram path now
-carries a deadline (default **250 ms**, `set_udp_frame_deadline_ms(0)` to
-disable). `tcp_write_loop` checks it immediately before the only write(2):
-once bytes are in the kernel, TCP will deliver them no matter how late, so
-that is the last point where a stale datagram can still be turned back into
-an ordinary clean loss. Both directions are covered because both ends run
-their own writer; no negotiation, wire-format change, or extra subflow state
-is involved.
-
-Only **unordered inner traffic** (UDP / QUIC / video) is stamped. Inner TCP
-frames keep full reliability, and control frames (keepalives, Assign, route
-pushes) never expire. In steady state nothing expires — the deadline only
-bites when an outbound queue is actually backing up. The UDP carrier and its
-data plane are untouched.
-
 **One decision per flow.** The scheduler caches the chosen subflow for the
 whole rotation epoch and reuses it for every packet; only a dead connection
 forces a single re-decision. It does **not** re-run `min_by_key(backlogs)` per
